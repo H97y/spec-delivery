@@ -1,0 +1,224 @@
+# spec-delivery
+
+面向多 AI 编程 Agent（**Claude Code**、**Codex**、**Antigravity**）的通用 **OpenSpec 契约交付编排与审批审计 Skill 工具**。
+
+它把 **OpenSpec**（主规格与增量契约）、可选的 **Superpowers**（TDD、调试、审查方法论）和可选的 **grilling**（需求取舍访谈）收口到一个轻量、可跨会话接续的交付控制器里：正常业务变更只需用户通过独立通道完成 **A（批准实施）** 与 **B（验收并授权同步归档）** 两次确认，Git 提交、合并、推送、发布和清理始终另按用户授权执行。
+
+> 详细运维、隔离验收与回滚手册见 [MAINTENANCE.md](MAINTENANCE.md)。
+
+## 解决的问题
+
+| 痛点 | spec-delivery 的做法 |
+| --- | --- |
+| 模型把“连续执行”误解为后续版本的预授权，或自行传入摘要放行 | 移除 `--approved` / `--accepted` 等自批参数；所有批准只能由用户在独立审批队列中完成系统身份认证后写入 |
+| 跨会话、上下文压缩或切换客户端后丢失进度与批准 | 将状态、事件、快照、证据与审批引用持久化到 `~/.local/state/spec-delivery/`，新会话用 `SD next` 一键恢复并核对执行权 |
+| 先改主规格、再在归档目录补写变更文件 | 创建时登记基线与受保护路径快照；B 前在隔离副本完成语义合并预览并冻结字节；B 后确定性落盘并用 `SD audit` 反查 Git 差异 |
+| 上游工具编排冲突、或插件小版本升级打断在途变更 | `SD read` 按需加载方法正文并注入阶段约束；插件目录哈希仅记审计，通过 `SD doctor` 能力探测自动放行兼容更新 |
+
+## 核心特性
+
+- **单一状态引导入口（`SD next [ID]`）**：只读返回变更实例、阶段、执行权归属、缺口和下一步命令；在 `DRAFT` 阶段不提前吐出未登记模板，避免跳过 `SD plan`。
+- **独立审批队列（`skill/scripts/Approval.swift`）**：macOS 上由用户主动打开，使用 `LocalAuthentication` 逐次认证，待审项按时间倒序置顶；确认前后二次核对实际内容与工作区，支持稍后处理（重开）、拒绝、撤回未归档决定与崩溃接管。
+- **无新增提交即可差异审查**：基于任务开始与批准基线的快照生成单任务和全变更差异包（`SD package`），无需为了审查工具强行创建中间 commit，也不删除 `.superpowers/sdd/` 证据。
+- **快照绑定的测试与审查证据**：通过 `tasks.md` 中的 `- Verify:` 声明验收条件，显式执行 `SD test` 采集日志、退出码与 JUnit XML / Jest JSON 报告明细；历史拼错或临时探索失败命令不会永久阻塞验收。
+- **隔离合并预览 + 确定性归档**：`SD preview` 在工作区内被 Git 忽略的隔离副本中完成主规格合并，`SD request B` 校验并冻结字节，`SD archive` 只应用已批准字节并支持中断恢复与收据核对。
+- **受保护路径审计与钩子**：`SD audit` 从 Git 差异反查 `openspec/specs/` 与 `openspec/changes/`（不误报普通业务或文档提交），支持 `--change`、`--since` 和 `--staged`，可通过 `SD hook --install` 安装非覆盖式 `pre-commit` 钩子。
+- **多客户端统一托管**：`manage.py` 维护共享技能入口 `~/.agents/skills/spec-delivery/` 及 Claude Code、Codex、Antigravity 的路由标记段，支持预览、同步、检查与安全回滚。
+
+## 交付状态机与流程总览
+
+```mermaid
+flowchart LR
+    NEW["未登记"] -->|SD new| DRAFT["DRAFT<br/>SD plan"]
+    DRAFT -->|SD request A| WAIT_A["AWAITING_A<br/>独立审批队列"]
+    WAIT_A -->|批准 A| IMPL["IMPLEMENTING<br/>test / review / done"]
+    WAIT_A -->|拒绝 / 撤回 / rescope| DRAFT
+    IMPL -->|全部任务 done| VERIFY["VERIFYING<br/>final 证据与 preview"]
+    VERIFY -->|SD request B| WAIT_B["AWAITING_B<br/>独立审批队列"]
+    WAIT_B -->|批准 B| ACC["ACCEPTED<br/>SD archive"]
+    WAIT_B -->|拒绝 / 撤回| VERIFY
+    WAIT_B -->|rescope| DRAFT
+    ACC -->|SD archive| ARCH["ARCHIVING<br/>事务落盘与恢复"]
+    ARCH -->|校验完成| DONE["ARCHIVED<br/>SD audit"]
+```
+
+- **正常路径仅两次人工审批**：Gate A 批准方案实施；Gate B 验收冻结候选并授权按预览同步主规格与归档一次。
+- **授权边界**：专用分支不自动授予 `git commit`、`merge`、`push`、部署或清理权限。
+- **轻量例外**：只读问答、纯文档、纯样式、仅补测和不改变行为的低风险局部修改不启动交付流程，按项目规则直接验证。
+
+## 外部依赖
+
+本仓库**不包含**也不 fork 以下上游工具，运行时直接从你的本机环境读取，升级也通过各自原渠道完成。
+
+### 1. 基础环境
+
+| 依赖 | 要求 | 说明 |
+| --- | --- | --- |
+| **Python** | 3.9+ | 仅使用标准库，无额外 `pip` 依赖 |
+| **Git** | 常用现代版本 | 交付写操作须在专用分支（非 `main` / `master` / detached HEAD）上进行 |
+| **macOS + Swift** | Xcode Command Line Tools | 独立审批队列 `Approval.swift` 依赖 AppKit 与 `LocalAuthentication`；其他平台仍可运行只读查询与 `SD doctor`，无本机审批端时停在待审阶段 |
+
+### 2. 上游技能与工具依赖
+
+| 外部依赖 | 级别 | 兼容范围与来源 | 在工作流中的职责 |
+| --- | --- | --- | --- |
+| **OpenSpec** | **必需** | CLI `2.4.2+`（当前适配 2.x 同主版本）及原生 OpenSpec 技能（`openspec`、`openspec-sync-specs`、`openspec-archive-change` 等）；当前写入流程要求仓库内本地 `schema: spec-driven` | 主规格真相源、变更四件套、严格校验、产物规则与同步语义。升级后运行 `SD doctor` 核验模板与指令输出 |
+| **Superpowers** | **可选** | `7.1.0+`（当前适配 7.x 同主版本，来自 Claude Code Marketplace 或 Codex 插件缓存） | 通过 `SD read superpowers:<技能名>` 按需复用 TDD、系统调试、代码审查、完成前验证等方法论正文。**未安装、跨主版本或缓存多份时自动降级为内置流程，不阻断主交付** |
+| **grilling** | **可选** | 优先复用用户已安装版本；执行在线 `manage.py --sync` 时可按需从 `mattpocock/skills` 拉取到 `~/.local/share/spec-delivery/grilling/SKILL.md`（可用 `--update-grilling` 刷新） | A 前需求澄清与设计树访谈，结论沉淀进 `proposal.md` / `design.md`。**离线模式或未安装时自动退回内置简短澄清规则** |
+
+### 三方工具分工边界
+
+| 工具 | 负责 | 不负责（由 spec-delivery 与项目规则接管） |
+| --- | --- | --- |
+| **grilling** | 澄清未决业务取舍与关键约束 | 不另建独立访谈计划，不代替 OpenSpec 产物 |
+| **OpenSpec** | 规格契约、增量校验、同步语义与模板 | 不直接决定审批授权，B 前只在隔离副本合并 |
+| **Superpowers** | 按需提供 TDD / 调试 / 审查 / 验证方法 | 不接管分支、worktree、自动 commit、证据清理或 `finishing-a-development-branch` |
+
+## 安装与多客户端配置
+
+在仓库根目录执行（默认只预览，显式 `--sync` 才会写入）：
+
+```bash
+# 1. 预览将修改的目标路径（不落盘）
+python3 -B manage.py --dry-run --offline
+
+# 2. 同步部署到当前用户目录（在线去掉 --offline 可按需补拉缺失的 grilling）
+python3 -B manage.py --sync --offline
+
+# 3. 检查本地部署与上游兼容性
+python3 -B "$HOME/.local/share/spec-delivery/manage.py" --check --offline
+python3 -I -B "$HOME/.agents/skills/spec-delivery/scripts/sd.py" doctor
+```
+
+常用管理参数：
+
+| 命令 | 作用 |
+| --- | --- |
+| `python3 -B manage.py --list` | 查看受管的客户端路由、原生资源、Superpowers 与不干预的用户技能 |
+| `python3 -B manage.py --dry-run [--offline]` | 预览变更，不写入文件 |
+| `python3 -B manage.py --sync [--offline]` | 安装或更新共享入口与客户端配置（每次写入均生成私有备份） |
+| `python3 -B manage.py --check [--offline]` | 检查待同步差异与上游脚本兼容性 |
+| `python3 -B manage.py --update-grilling` | 更新管理器维护的私有 `grilling` 副本（不覆盖用户自有安装） |
+| `python3 -B manage.py --rollback` | 按最新有效备份安全回滚（检测到手动修改、协议冲突或在途事务时停止） |
+
+部署位置与客户端托管范围（支持 `CLAUDE_CONFIG_DIR` 与 `CODEX_HOME` 环境变量）：
+
+- **共享技能入口**：`~/.agents/skills/spec-delivery/`
+- **已部署管理器与源码包**：`~/.local/share/spec-delivery/`
+- **Claude Code**：创建软链接 `~/.claude/skills/spec-delivery`，维护 `~/.claude/CLAUDE.md` 路由标记段与 `~/.claude/settings.json` 中的 `skillOverrides`（保留你原有的插件开关与 `off` 项）
+- **Codex**：维护 `~/.codex/AGENTS.md` 路由标记段与 `~/.codex/config.toml` 托管块
+- **Antigravity**：当 `~/.gemini/` 存在时，维护 `~/.gemini/AGENTS.md` 路由标记段
+
+日常调用方式：
+
+- **Codex**：`$spec-delivery`
+- **Claude Code**：`/spec-delivery`
+- **Antigravity / 自然语言**：“按交付流程处理……”
+
+> 首次部署或更新上游插件后，请在新会话中验证启动注入、Plan 模式、`/grill-me` 与技能自动发现行为。
+
+## 端到端工作流与命令速查
+
+下文 `SD` 指：
+
+```bash
+SD="python3 -I -B $HOME/.agents/skills/spec-delivery/scripts/sd.py"
+```
+
+在**目标 Git 项目的根目录**且处于**专用分支**上执行：
+
+```bash
+# 0. 检查当前状态或新建变更
+$SD next
+$SD new my-change --target src/label.mjs --target src/label.test.mjs
+
+# 1. 按依赖顺序逐项获取 OpenSpec 模板与规则并编写产物（proposal / design / specs / tasks）
+$SD plan my-change
+
+# 2. 申请 Gate A（支持修订后增量补齐 --target / --input / --also / --exclude / --mode）
+$SD request my-change A
+# 用户在 macOS 终端自行打开审批队列完成认证：
+swift "$HOME/.agents/skills/spec-delivery/scripts/Approval.swift"
+
+# 3. 实施每个任务（示例：Task 1.1）
+$SD test my-change 1.1 --red -- node --test label.test.mjs
+$SD test my-change 1.1 -- node --test label.test.mjs
+$SD package my-change                                          # 可选：先查看任务差异包
+$SD review my-change 1.1 --kind self --file .superpowers/sdd/review-1.1.md
+$SD done my-change 1.1
+
+# 4. 最终验证与 B 前隔离合并预览
+$SD test my-change final -- node --test
+$SD review my-change final --kind self --file .superpowers/sdd/review-final.md
+$SD preview my-change                                          # 仅在返回的 copy 目录编辑合并后的主规格
+$SD request my-change B
+# 用户在独立审批队列验收并授权归档
+
+# 5. 确定性归档与审计
+$SD archive my-change
+$SD audit --change my-change
+$SD hook --install                                             # 可选：安装非覆盖式 pre-commit 钩子
+```
+
+### 关键约定
+
+- **会话与执行权**：写操作优先自动识别 `CODEX_THREAD_ID`、`ANTIGRAVITY_CONVERSATION_ID` 或 `CLAUDE_SESSION_ID`；无内置变量时设置一次唯一 `SD_SESSION`（可配合 `SD_CLIENT`）并在本会话保持。正常交接用 `SD release ID` → `SD claim ID`；原会话失联时用 `SD claim ID --request-takeover` 经审批队列确认接管。
+- **`tasks.md` 验证声明**：每个任务复选框后需至少一条 `- Verify:` JSON 声明，例如：
+  ```markdown
+  - Verify: {"command":["mvn","test"],"timezone":"UTC","reports":["target/surefire-reports/TEST-*.xml"],"classes":["example.LabelTest"]}
+  ```
+  静态检查可单列 `"static":true`，不能替代实际测试。
+- **`--mode` 审查门禁语义**：默认 `--mode inline` 允许 `--kind self` 或 `independent`；`--mode sdd` 强制每项任务及 `final` 均登记 `--kind independent` 独立审查（仅控制审查门禁，不调用 Superpowers 端到端执行器）。
+- **`SD revise ID A/B`**：默认增量保留已配置的 `--target`、`--input`、`--generated`、`--also`、`--exclude` 与 `--mode`；仅在需要整体清空范围重设时显式加 `--reset-scope`。
+
+## 仓库结构
+
+```text
+spec-delivery/
+├── manage.py                     # 预览、部署、检查、grilling 更新、备份与安全回滚
+├── README.md                     # 本说明文档
+├── MAINTENANCE.md                # 维护、隔离验收、故障排查与发布回滚手册
+├── LICENSE                       # MITNC-1.0 许可证
+├── .gitignore                    # 忽略本地 iterations/ 与运行缓存
+├── skill/
+│   ├── SKILL.md                  # 共享技能入口
+│   ├── agents/openai.yaml        # 技能展示元数据
+│   ├── references/
+│   │   ├── baseline.md           # 基线与现行规格核对规则
+│   │   ├── plan.md               # 变更四件套、任务表与 - Verify: 规范
+│   │   └── run.md                # 跨会话接续、测试、审查、预览与归档流程
+│   └── scripts/
+│       ├── sd.py                 # 主控制器 CLI
+│       ├── state.py              # 项目/实例状态、文件锁与工作区快照
+│       ├── approval.py           # 只读审批查询与请求提交
+│       ├── Approval.swift        # macOS 独立审批队列（AppKit + LocalAuthentication）
+│       ├── native.py             # 上游依赖探测与兼容性指纹
+│       ├── check.py              # OpenSpec 增量、场景映射与任务表校验
+│       ├── evidence.py           # 测试执行、报告解析、差异包与审查记录绑定
+│       ├── archive.py            # 隔离副本合并预览、确定性落盘与中断恢复
+│       └── audit.py              # 受保护路径 Git 反查审计与 pre-commit 钩子
+└── tests/
+    ├── test_delivery.py          # 隔离临时 HOME 自动化测试（不随技能部署）
+    └── prepare_acceptance.sh     # 真实 macOS 审批队列验收夹具脚本
+```
+
+> 注：若本地存在 `iterations/` 目录，它仅用于存放私有迭代方案、审查与验证记录，已写入 `.gitignore` 不会推送到远端。
+
+## 安全模型与防护边界
+
+- **本地数据目录**：运行状态保存在 `~/.local/state/spec-delivery/`（权限 `0700`），其中 `approvals/` 存状态、事件、快照与证据，`queue/` 存审批请求，`authority/` 由审批端写入决定。
+- **不接受凭据与自批参数**：拒绝明文凭证参数（如 `password=`、`api_key=`、`access_token=`、`secret=`），日志与审查记录应保持脱敏。
+- **本地边界说明**：审批端与执行端在同一登录用户下运行，脚本能够拦截正常路径的跳过、自批、缓存篡改与漏测；但无法阻止同用户拥有写权限的进程直接修改文件、替换校验器或跳过本地 Git 钩子。需要强防篡改时，应配合远端独立 CI 验签与受保护分支规则。
+
+## 测试与维护
+
+```bash
+python3 -B tests/test_delivery.py -v
+swiftc -typecheck skill/scripts/Approval.swift
+```
+
+真实验收流程（`tests/prepare_acceptance.sh`）、隔离安装演练、升级检查与回滚步骤见 [MAINTENANCE.md](MAINTENANCE.md)。
+
+## 许可证
+
+本项目采用 **MIT + NO CLAUDE License (MITNC-1.0)**（`LicenseRef-MITNC-1.0`），完整条款见 [LICENSE](LICENSE)。

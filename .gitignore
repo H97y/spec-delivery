@@ -1,0 +1,16 @@
+# 本地迭代方案、审查与验证记录，不推送至远端 GitHub
+iterations/
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# macOS / editor / runtime scratch
+.DS_Store
+.superpowers/
+*.log
+
+# Environment / secrets
+.env
+.env.*

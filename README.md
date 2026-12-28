@@ -1,8 +1,8 @@
 # spec-delivery
 
-面向多 AI 编程 Agent（**Claude Code**、**Codex**、**Antigravity**）的通用 **OpenSpec 契约交付编排与审批审计 Skill 工具**。
+> **集成 OpenSpec、Superpowers 与 grilling 的生产级工作流** —— 以 **Spec 作为唯一权威事实（Single Source of Truth）**，面向多 AI 编程 Agent（**Claude Code**、**Codex**、**Antigravity**），旨在成为稳定、可审计、可跨会话接续的生产级开发工具。
 
-它把 **OpenSpec**（主规格与增量契约）、可选的 **Superpowers**（TDD、调试、审查方法论）和可选的 **grilling**（需求取舍访谈）收口到一个轻量、可跨会话接续的交付控制器里：正常业务变更只需用户通过独立通道完成 **A（批准实施）** 与 **B（验收并授权同步归档）** 两次确认，Git 提交、合并、推送、发布和清理始终另按用户授权执行。
+它将 **OpenSpec**（主规格与增量契约）、可选的 **Superpowers**（TDD、调试、审查方法论）和可选的 **grilling**（需求取舍访谈）收口到同一个轻量交付控制器中，让一切设计决策、实现范围与验收标准始终锚定于受控的主规格。正常业务变更只需用户通过独立审批通道完成 **A（批准实施）** 与 **B（验收并授权同步归档）** 两次确认；Git 提交、合并、推送、发布与清理始终另按用户授权执行。
 
 > 详细运维、隔离验收与回滚手册见 [MAINTENANCE.md](MAINTENANCE.md)。
 

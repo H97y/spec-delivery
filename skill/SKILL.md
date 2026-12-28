@@ -5,7 +5,7 @@ description: 按 OpenSpec 主规格规划、接续、验证、验收和归档业
 
 # OpenSpec 交付
 
-在项目根执行。下文 `SD` 代表 `python3 -I -B "$HOME/.agents/skills/spec-delivery/scripts/sd.py"`。遵循用户范围、项目规则和领域技能。只做用户要求的阶段。
+在项目根执行。下文 `SD` 代表 `python3 -I -B "<本技能目录>/scripts/sd.py"`（即当前 `SKILL.md` 所在目录下的 `scripts/sd.py`；全局安装时为 `$HOME/.agents/skills/spec-delivery/scripts/sd.py`）。遵循用户范围、项目规则和领域技能。只做用户要求的阶段。
 
 1. 先核实分支、已有差异、相关主规格及在途增量。缺基线或发生冲突时读[基线](references/baseline.md)。问答和只读审查不启动交付。纯文档、样式、仅补测及行为不变的低风险局部修改按项目规则直接验证。
 2. 新会话、恢复上下文或切换客户端，先执行 `SD next [ID]`。有多个候选时核实 ID。已有变更不得补登记。无记录、能力缺失、来源冲突或操作结果不明时停止相关写入，说明实际缺口。

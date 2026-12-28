@@ -5,7 +5,7 @@
 在同一仓库、分支、用户状态目录下执行 `SD next ID`。只读查询不改变执行权，返回 `owned` 及脱敏持有人指纹 `owner`。写操作按会话加锁：优先自动识别客户端注入的 `CODEX_THREAD_ID`、`ANTIGRAVITY_CONVERSATION_ID` 或 `CLAUDE_SESSION_ID`；仅当客户端未导出会话变量（如部分 Claude Code 版本或纯终端）时，由本会话生成一次唯一 `SD_SESSION` 并在各次调用中保持，必要时配合 `SD_CLIENT` 标注客户端。禁止抄用脱敏指纹或混用他人 ID；上下文压缩遗忘自建 `SD_SESSION` 时走接管流程。
 
 - 正常交接由原会话在任务边界执行 `SD release ID`，新会话执行 `SD claim ID`。原会话失联时用 `SD claim ID --request-takeover` 申请，用户核对后新会话再 `SD claim ID`。有正在运行的操作、差异变化或未明事务时先查明现场。接管不批准 A 或 B。
-- `AWAITING_A` 和 `AWAITING_B` 保留原请求。用户在 macOS 终端自行运行 `swift "$HOME/.agents/skills/spec-delivery/scripts/Approval.swift"`，待审项按时间倒序置顶展示，审阅后完成系统认证。取消可从同一队列重开，尚未归档消费的已批准项可以撤回，已归档变更的历史授权不可撤回。认证不可用时保持等待。
+- `AWAITING_A` 和 `AWAITING_B` 保留原请求。用户在 macOS 终端自行运行 `swift "<本技能目录>/scripts/Approval.swift"`（或 `SD next` 返回的 `queue` 命令），待审项按时间倒序置顶展示，审阅后完成系统认证。取消可从同一队列重开，尚未归档消费的已批准项可以撤回，已归档变更的历史授权不可撤回。认证不可用时保持等待。
 - 实施前确认 `SD next ID` 显示 A 有效、持有人是本会话、阶段为 `IMPLEMENTING`。修订范围、模式或规划回到 [A](plan.md)。只有候选、验证或预览变化时用 `SD revise ID B`，保留 A 并补验。发现提前同步、缓存或审批来源不一致时暂停，先查证，不清场或补造凭证。
 
 ## 每项任务

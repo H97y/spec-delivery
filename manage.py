@@ -46,6 +46,8 @@ CLIENTS = {
     "codex": CODEX / "AGENTS.md",
     "antigravity": GEMINI / "AGENTS.md",
 }
+CLIENT_KEYS = tuple(CLIENTS.keys())
+CLIENTS_PREF = HISTORY / "clients.json"
 DOCS = tuple(CLIENTS.values())
 GRILL_URL = "https://raw.githubusercontent.com/mattpocock/skills/main/skills/productivity/grilling/SKILL.md"
 
@@ -138,37 +140,65 @@ def route(source):
     return splice(source, "<!-- spec-delivery:start -->", "<!-- spec-delivery:end -->", RULE)
 
 
+# 解析 --clients 列表，拒绝空值或未知客户端；未传时复用已保存偏好，兼容默认全部。
+def parse_clients(raw):
+    if raw is None:
+        return None
+    parts = [item.strip().lower() for item in raw.split(",") if item.strip()]
+    need(parts, "--clients 不能为空，可选 claude、codex、antigravity 或 all")
+    if "all" in parts:
+        need(len(parts) == 1, "--clients all 不能与其他客户端混用")
+        return list(CLIENT_KEYS)
+    unknown = [item for item in parts if item not in CLIENTS]
+    need(not unknown, f"未知客户端 {unknown}，可选 claude、codex、antigravity 或 all")
+    return [name for name in CLIENT_KEYS if name in parts]
+
+
+def selected_clients(explicit):
+    if explicit is not None:
+        return explicit
+    if CLIENTS_PREF.is_file():
+        saved = parse_clients(",".join(json.loads(CLIENTS_PREF.read_text())))
+        if saved:
+            return saved
+    return list(CLIENT_KEYS)
+
+
 # 保留用户设置的插件开关，启动注入须在目标客户端核实。
-# Codex 按名称追加禁用项，托管块放在最后，其他配置保持原文。
-def configure(powers, ordinary, provider):
-    for doc in DOCS:
-        if doc.parent == GEMINI and not GEMINI.exists():
+# 仅生成所选客户端的配置；Codex 按名称追加禁用项，托管块放在最后。
+def configure(powers, ordinary, provider, selected, explicit=False):
+    for name, doc in CLIENTS.items():
+        if name not in selected:
+            continue
+        if name == "antigravity" and not (explicit or GEMINI.exists()):
             continue
         yield doc, route(text(doc)).encode()
-    raw = text(SETTINGS)
-    d = json.loads(raw or "{}")
-    original = json.dumps(d, sort_keys=True)
-    plugins = d.get("enabledPlugins", {})
-    if any(plugins.get(key) for key in (MARKET, "superpowers@claude-plugins-official")):
-        print("Claude Code 已开启 Superpowers，请在新会话核实启动注入。保留插件设置。")
-    ov = d.setdefault("skillOverrides", {})
-    for name in sorted(ordinary):
-        if ov.get(name) != "off":
-            ov[name] = "user-invocable-only"
-    out = (
-        raw
-        if json.dumps(d, sort_keys=True) == original
-        else json.dumps(d, ensure_ascii=False, indent=2) + "\n"
-    )
-    yield SETTINGS, out.encode()
-    body = BEGIN + "\n"
-    for name in sorted(ordinary | {"superpowers:" + n for n in powers}):
-        body += "[[skills.config]]\nname = " + json.dumps(name) + "\nenabled = false\n"
-    body += END + "\n"
-    cfg = text(CONFIG)
-    # 托管块置于末尾，不改其他配置。
-    stripped = splice(cfg, BEGIN, END, "") if BEGIN in cfg or END in cfg else cfg
-    yield CONFIG, splice(stripped, BEGIN, END, body).encode()
+    if "claude" in selected:
+        raw = text(SETTINGS)
+        d = json.loads(raw or "{}")
+        original = json.dumps(d, sort_keys=True)
+        plugins = d.get("enabledPlugins", {})
+        if any(plugins.get(key) for key in (MARKET, "superpowers@claude-plugins-official")):
+            print("Claude Code 已开启 Superpowers，请在新会话核实启动注入。保留插件设置。")
+        ov = d.setdefault("skillOverrides", {})
+        for name in sorted(ordinary):
+            if ov.get(name) != "off":
+                ov[name] = "user-invocable-only"
+        out = (
+            raw
+            if json.dumps(d, sort_keys=True) == original
+            else json.dumps(d, ensure_ascii=False, indent=2) + "\n"
+        )
+        yield SETTINGS, out.encode()
+    if "codex" in selected:
+        body = BEGIN + "\n"
+        for name in sorted(ordinary | {"superpowers:" + n for n in powers}):
+            body += "[[skills.config]]\nname = " + json.dumps(name) + "\nenabled = false\n"
+        body += END + "\n"
+        cfg = text(CONFIG)
+        # 托管块置于末尾，不改其他配置。
+        stripped = splice(cfg, BEGIN, END, "") if BEGIN in cfg or END in cfg else cfg
+        yield CONFIG, splice(stripped, BEGIN, END, body).encode()
 
 
 # 只获取上游 Markdown，限制响应长度并检查来源与格式。这些检查不能证明上游内容可信。
@@ -190,7 +220,7 @@ def fetch_grill():
 # 限制同步与恢复的写入范围。新增受管文件时同时检查旧版迁移和回滚路径。
 def allowed(p):
     return (
-        p in {*DOCS, CONFIG, SETTINGS, LINK, GRILL, MANAGER}
+        p in {*DOCS, CONFIG, SETTINGS, LINK, GRILL, MANAGER, CLIENTS_PREF}
         or p in {SK / k for k in set(FILES) | set(V1)}
         or p in {PACKAGE / k for k in FILES}
     )
@@ -234,7 +264,7 @@ def journal():
 
 # 先保存原始字节、权限和前后摘要，再逐文件复核与写入。链接与自检通过后才将快照标成有效。
 # 多文件更新并非单次原子操作。异常时只撤销仍符合预期的写入，避免覆盖并发修改。
-def commit(edits):
+def commit(edits, check_link=True):
     if not edits:
         print("已同步，无需写入")
         return
@@ -256,7 +286,8 @@ def commit(edits):
             write(p, after, record["mode"])
             changed.append((p, before, after, record["mode"]))
             need(readback(p) == after, f"写入复核失败 {p}")
-        need(LINK.samefile(SK), "Claude Code 链接未指向同一目录")
+        if check_link:
+            need(LINK.samefile(SK), "Claude Code 链接未指向同一目录")
         run(sys.executable, "-B", str(SK / "scripts/sd.py"), "doctor", cwd=HOME)
         work.rename(snap / "active.json")
     except BaseException:
@@ -317,14 +348,51 @@ def rollback():
     print("已恢复上次同步前的文件", index.parent)
 
 
+# 将本工具的 skill/ 目录以软链接方式挂载到单个目标项目，便于免全局安装直接试用。
+def link_project(target_dir):
+    project = Path(target_dir).expanduser().resolve()
+    need(project.is_dir(), f"目标项目目录不存在 {project}")
+    need(SOURCE.is_dir(), f"找不到技能源目录 {SOURCE}")
+    shared = project / ".agents/skills/spec-delivery"
+    claude = project / ".claude/skills/spec-delivery"
+    pairs = [
+        (shared, str(SOURCE)),
+        (claude, os.path.relpath(shared, claude.parent)),
+    ]
+    for dest, raw_target in pairs:
+        if dest.is_symlink():
+            need(
+                dest.resolve() == SOURCE.resolve(),
+                f"保留已有同名软链接（指向其他位置） {dest}",
+            )
+            print("已挂载", dest)
+            continue
+        need(not dest.exists(), f"保留已有同名文件或目录 {dest}")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.symlink_to(raw_target, target_is_directory=True)
+        print("挂载", dest, "->", raw_target)
+    print("提示：项目级挂载不修改全局路由或插件自动发现规则。全局安装请运行 python3 -B manage.py --sync")
+
+
 # 管理端命令。先处理只读查询与回滚，再计算同步差异。预览和检查均在提交前退出。
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     actions = ap.add_mutually_exclusive_group()
     for key in ["list", "check", "dry-run", "sync", "rollback", "update-grilling"]:
         actions.add_argument("--" + key, action="store_true")
+    actions.add_argument("--link-project", metavar="PATH", help="将 skill/ 软链挂载到目标项目")
+    ap.add_argument(
+        "--clients",
+        metavar="LIST",
+        help="只配置指定客户端（claude,codex,antigravity 或 all）；未传时沿用上次选择",
+    )
     ap.add_argument("--offline", action="store_true")
     args = ap.parse_args()
+    if args.link_project:
+        link_project(args.link_project)
+        return
+    explicit_clients = parse_clients(args.clients)
+    selected = selected_clients(explicit_clients)
     need(not SK.is_symlink(), "来源目录为符号链接，未写入")
     for sub in ("scripts", "agents", "references"):
         need(not (SK / sub).is_symlink(), "来源子目录为符号链接，未写入")
@@ -389,13 +457,16 @@ def main():
         )
         propose(SK / k, v, True)
         propose(PACKAGE / k, v, True)
-    if LINK.is_symlink():
-        need(LINK.resolve() == SK.resolve(), "Claude Code 已有其他同名技能")
-    else:
-        need(not LINK.exists(), "Claude Code 已有同名目录，未覆盖")
-        propose(LINK, "link:" + os.path.relpath(SK, LINK.parent))
-    for p, after in configure(powers, ordinary, provider):
+    if "claude" in selected:
+        if LINK.is_symlink():
+            need(LINK.resolve() == SK.resolve(), "Claude Code 已有其他同名技能")
+        else:
+            need(not LINK.exists(), "Claude Code 已有同名目录，未覆盖")
+            propose(LINK, "link:" + os.path.relpath(SK, LINK.parent))
+    for p, after in configure(powers, ordinary, provider, selected, explicit=explicit_clients is not None):
         propose(p, after)
+    if explicit_clients is not None:
+        propose(CLIENTS_PREF, (json.dumps(selected, ensure_ascii=False) + "\n").encode())
     propose(MANAGER, MYSELF.read_bytes(), True)
     if not report["grilling"] or args.update_grilling:
         if args.update_grilling:
@@ -413,6 +484,7 @@ def main():
             else:
                 propose(GRILL, data, True)
                 print("已核对 grilling 格式，内容摘要", sha(data))
+    print("目标客户端", ", ".join(selected))
     for p, before, after in changes:
         print("新增" if before is None else "更新", p)
     if args.check or args.dry_run or not (args.sync or args.update_grilling):
@@ -421,10 +493,13 @@ def main():
         print("管理范围内的配置与原生脚本检查通过" if args.check else "仅预览，未改文件")
         return
     guard_protocol(changes)
-    commit(changes)
-    print(
-        "Codex 用 $spec-delivery，Claude Code 用 /spec-delivery，Antigravity 按路由使用共享入口。请在新会话中验证。"
-    )
+    commit(changes, check_link="claude" in selected)
+    hints = {
+        "claude": "Claude Code 用 /spec-delivery",
+        "codex": "Codex 用 $spec-delivery",
+        "antigravity": "Antigravity 按路由使用共享入口",
+    }
+    print("，".join(hints[name] for name in selected) + "。请在新会话中验证。")
     print("管理命令  python3 ~/.local/share/spec-delivery/manage.py --check")
 
 

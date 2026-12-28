@@ -70,7 +70,7 @@ python3 -B manage.py --sync --offline
 ```
 
 - 共享入口为 `~/.agents/skills/spec-delivery/`，Claude Code 使用 `~/.claude/skills/spec-delivery` 链接。管理器及其配套源码安装在 `~/.local/share/spec-delivery/`。`--list` 查看管理范围，仓库版 `--check` 比较待发布版本，已安装版 `--check` 核对本地部署。
-- 管理器维护 Claude Code 的 `CLAUDE.md` 和 `settings.json`、Codex 的 `AGENTS.md` 和 `config.toml`，存在 `~/.gemini/` 时维护其 `AGENTS.md` 路由标记段。支持 `CLAUDE_CONFIG_DIR` 和 `CODEX_HOME`。保留手动禁用项和插件开关。自动发现及更新需在客户端另行实测。
+- 管理器支持通过 `--clients claude,codex,antigravity|all` 按需只配置选中的客户端（偏好保存在 `~/.local/state/spec-delivery/clients.json`，后续 `--check` / `--sync` 默认沿用）。`claude` 维护 `CLAUDE.md`、`settings.json` 与技能软链，`codex` 维护 `AGENTS.md` 和 `config.toml`，`antigravity` 维护 `~/.gemini/AGENTS.md` 路由标记段。支持 `CLAUDE_CONFIG_DIR` 和 `CODEX_HOME`。保留手动禁用项和插件开关。自动发现及更新需在客户端另行实测。
 - 用 `python3 -I -B "$HOME/.agents/skills/spec-delivery/scripts/sd.py" doctor` 检查能力。用 `path openspec`、`path superpowers:test-driven-development` 等查看实际路径。原渠道更新上游后复查。在线 `--sync` 可能补取缺失的 grilling，`--update-grilling` 仅用于管理器维护的私有副本。
 - `SD audit --since 提交` 逐提交对照第一父提交，并核对当前工作区及暂存区。`SD hook` 仅显示命令，获授权后 `SD hook --install` 才创建本地 pre-commit。已有钩子须手动衔接 `SD audit --staged`，安装不会覆盖。
 

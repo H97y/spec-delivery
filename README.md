@@ -76,28 +76,59 @@ flowchart LR
 
 ## 安装与多客户端配置
 
-在仓库根目录执行（默认只预览，显式 `--sync` 才会写入）：
+提供两种方式：**全局安装一次（推荐，所有项目通用）** 和 **单项目快捷挂载（免全局改配置）**。
+
+### 方式一：按需选择客户端安装（推荐）
+
+`./install.sh` **不会静默修改全部客户端**。在终端直接运行会弹出交互菜单，由你选择仅安装 Claude Code、Codex、Antigravity、多选、全部，或仅挂载到单个项目：
 
 ```bash
-# 1. 预览将修改的目标路径（不落盘）
-python3 -B manage.py --dry-run --offline
+# 交互式选择目标 Agent（不会修改未选中的客户端）
+./install.sh --offline
 
-# 2. 同步部署到当前用户目录（在线去掉 --offline 可按需补拉缺失的 grilling）
-python3 -B manage.py --sync --offline
+# 或非交互直接指定单个 / 多个客户端
+./install.sh --clients codex --offline
+./install.sh --clients claude,antigravity --offline
+./install.sh --clients all --dry-run --offline   # 先预览，不落盘
 
-# 3. 检查本地部署与上游兼容性
+# 检查本地部署与上游兼容性（--check 自动沿用上次选择的客户端）
 python3 -B "$HOME/.local/share/spec-delivery/manage.py" --check --offline
 python3 -I -B "$HOME/.agents/skills/spec-delivery/scripts/sd.py" doctor
 ```
 
-常用管理参数：
+### 方式二：单项目快捷挂载 / 直放 `skill/`
+
+不想修改全局配置时，可将仓库内的 **`skill/` 子目录**（而非仓库根目录）挂载或复制到目标项目的 `skills/` 目录。`SKILL.md` 与 `references/run.md` 已采用相对技能目录定位脚本，脚本与 `Approval.swift` 也完全路径无关，放入后即可直接运行：
+
+```bash
+# 一键软链挂载到目标项目的 .agents/skills/spec-delivery 与 .claude/skills/spec-delivery
+./install.sh --project /path/to/your-project
+# 等价于：python3 -B manage.py --link-project /path/to/your-project
+```
+
+也可手动复制或软链：`ln -s /path/to/spec-delivery/skill /path/to/your-project/.agents/skills/spec-delivery`。
+
+> 注意：运行 `./install.sh --project` 时会跳过已有同名文件、目录或指向别处的软链，不会覆盖用户内容。
+
+### 两种方式差异
+
+| 维度 | 全局安装（推荐） | 单项目挂载 / 直放 `skill/` |
+| --- | --- | --- |
+| 覆盖范围 | 本机所有项目通用 | 仅当前目标项目 |
+| 全局路由（`CLAUDE.md` / `AGENTS.md`） | 自动维护标记段 | 不修改 |
+| 抑制原生 `openspec*` / `superpowers:*` 自动发现 | 自动维护（Claude / Codex） | 不修改（建议显式调用 `/spec-delivery` 或 `$spec-delivery`） |
+| 私有 `grilling` 补拉与管理器 `--rollback` | 支持 | 不包含（仍可复用已安装的外部技能） |
+| 审批状态与证据目录 | 统一位于 `~/.local/state/spec-delivery/` | 统一位于 `~/.local/state/spec-delivery/`（不污染项目仓库） |
+
+### 常用管理参数
 
 | 命令 | 作用 |
 | --- | --- |
 | `python3 -B manage.py --list` | 查看受管的客户端路由、原生资源、Superpowers 与不干预的用户技能 |
 | `python3 -B manage.py --dry-run [--offline]` | 预览变更，不写入文件 |
-| `python3 -B manage.py --sync [--offline]` | 安装或更新共享入口与客户端配置（每次写入均生成私有备份） |
-| `python3 -B manage.py --check [--offline]` | 检查待同步差异与上游脚本兼容性 |
+| `python3 -B manage.py --sync [--clients LIST] [--offline]` | 按所选客户端（`claude,codex,antigravity` 或 `all`）部署，未传时沿用上次选择；每次写入均生成私有备份 |
+| `python3 -B manage.py --link-project PATH` | 将 `skill/` 软链挂载到单个目标项目（不修改全局配置） |
+| `python3 -B manage.py --check [--clients LIST] [--offline]` | 检查待同步差异与上游脚本兼容性 |
 | `python3 -B manage.py --update-grilling` | 更新管理器维护的私有 `grilling` 副本（不覆盖用户自有安装） |
 | `python3 -B manage.py --rollback` | 按最新有效备份安全回滚（检测到手动修改、协议冲突或在途事务时停止） |
 
@@ -175,7 +206,8 @@ $SD hook --install                                             # 可选：安装
 
 ```text
 spec-delivery/
-├── manage.py                     # 预览、部署、检查、grilling 更新、备份与安全回滚
+├── install.sh                    # 一键全局安装 / 单项目软链挂载入口
+├── manage.py                     # 预览、部署、项目挂载、检查、grilling 更新、备份与安全回滚
 ├── README.md                     # 本说明文档
 ├── MAINTENANCE.md                # 维护、隔离验收、故障排查与发布回滚手册
 ├── LICENSE                       # MITNC-1.0 许可证

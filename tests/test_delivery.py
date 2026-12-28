@@ -513,6 +513,69 @@ class Delivery(unittest.TestCase):
         self.assertEqual(route.read_text(), "其他指令\n")
         self.assertEqual(json.loads(settings.read_bytes()), user)
 
+        # 按单客户端安装：只修改 codex，不碰 claude 与 antigravity；后续 --check 沿用选择。
+        only_home = self.home / "only-codex-home"
+        only_home.mkdir()
+        only_env = {**self.env, "HOME": str(only_home)}
+        only_env.pop("CLAUDE_CONFIG_DIR", None)
+        only_env.pop("CODEX_HOME", None)
+        proc = subprocess.run(
+            [sys.executable, "-B", str(manager), "--sync", "--clients", "codex", "--offline"],
+            env=only_env,
+            text=True,
+            capture_output=True,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        self.assertTrue((only_home / ".codex/AGENTS.md").is_file())
+        self.assertTrue((only_home / ".codex/config.toml").is_file())
+        self.assertTrue((only_home / ".agents/skills/spec-delivery/scripts/sd.py").is_file())
+        self.assertFalse((only_home / ".claude").exists())
+        self.assertFalse((only_home / ".gemini").exists())
+        chk = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(only_home / ".local/share/spec-delivery/manage.py"),
+                "--check",
+                "--offline",
+            ],
+            env=only_env,
+            text=True,
+            capture_output=True,
+        )
+        self.assertEqual(chk.returncode, 0, chk.stderr + chk.stdout)
+        refuse = subprocess.run(
+            [str(SOURCE / "install.sh"), "--offline"],
+            input="",
+            env=only_env,
+            text=True,
+            capture_output=True,
+        )
+        self.assertNotEqual(refuse.returncode, 0)
+        self.assertIn("拒绝静默全局安装", refuse.stderr)
+
+        # 项目级软链挂载：幂等、不覆盖已有文件，且 SKILL.md / run.md 不硬编码全局路径。
+        target = self.home / "another-project"
+        target.mkdir()
+        self.execute(sys.executable, "-B", manager, "--link-project", target)
+        shared_link = target / ".agents/skills/spec-delivery"
+        claude_link = target / ".claude/skills/spec-delivery"
+        self.assertTrue(shared_link.is_symlink() and shared_link.resolve() == (SOURCE / "skill").resolve())
+        self.assertTrue(claude_link.is_symlink() and claude_link.resolve() == (SOURCE / "skill").resolve())
+        self.assertIn("已挂载", self.execute(sys.executable, "-B", manager, "--link-project", target))
+        self.assertNotIn(
+            '"$HOME/.agents/skills/spec-delivery/scripts/sd.py"', (SOURCE / "skill/SKILL.md").read_text()
+        )
+        self.assertNotIn(
+            '"$HOME/.agents/skills/spec-delivery/scripts/Approval.swift"',
+            (SOURCE / "skill/references/run.md").read_text(),
+        )
+        blocked = self.home / "blocked-project"
+        put(blocked / ".agents/skills/spec-delivery/SKILL.md", "existing")
+        self.assertIn(
+            "保留已有", self.execute(sys.executable, "-B", manager, "--link-project", blocked, ok=False)
+        )
+
     def test_T14_requirements(self):
         self.plan()
         task = self.directory / "tasks.md"

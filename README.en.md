@@ -4,7 +4,7 @@
 
 > **A production-grade workflow integrating OpenSpec, Superpowers, and grilling** — using **Spec as the Single Source of Truth** for multi-agent AI coding (**Claude Code**, **Codex**, **Antigravity**), designed to be reliable, auditable, and resumable across sessions.
 
-New changes use **automatic quality checks** by default. The agent works from the main OpenSpec contracts, runs TDD and reviews, and validates the archive preview. A checks the plan and scope. B checks the evidence and frozen preview. Within the requested scope, the agent proceeds after each check and only asks about ambiguity, material risk or a necessary decision.
+New changes use **automatic quality checks** by default. The agent works from the main OpenSpec contracts, runs TDD and reviews, and validates the archive preview. A (**Planning Check**) validates the plan, scope and acceptance criteria. B (**Delivery Check**) validates tests, reviews, the final snapshot and frozen preview. These are automatic quality gates, not human approvals; the A/B command identifiers and state values are unchanged. Within the requested scope, the agent proceeds after each check and only asks about ambiguity, material risk or a necessary decision.
 
 - **No approval setup is needed.** Codex, Claude Code and Antigravity share the same controller. The default path needs no Swift launch, OS authentication, typed justification, proprietary question hooks, SSH or background service.
 - **Upgrades.** Finish active work with its original controller before previewing and syncing the update. Existing instances and records without a mode keep their original independent approvals. Each new instance defaults to `auto`, including projects with prior strict changes. Choose `SD new ID --approval-mode strict` at creation for human approvals. The mode is fixed for that instance.
@@ -12,7 +12,7 @@ New changes use **automatic quality checks** by default. The agent works from th
 
 > [!NOTE]
 > **Upstream upgrade compatibility**: This tool neither forks nor bundles upstream source code; it integrates through version checks and live capability probing.
-> - **Minor / body updates**: Same-major updates (OpenSpec `2.x` ≥ `2.4.2`, Superpowers `7.x` ≥ `7.1.0`) and grilling body updates are allowed automatically once `SD doctor` passes, without interrupting in-flight changes (if planning instructions change, `revise A` is prompted before requesting Gate A).
+> - **Minor / body updates**: Same-major updates (OpenSpec `2.x` ≥ `2.4.2`, Superpowers `7.x` ≥ `7.1.0`) and grilling body updates are allowed automatically once `SD doctor` passes, without interrupting in-flight changes (if planning instructions change, `revise A` is prompted before the Planning Check (A)).
 > - **Cross-major / breaking changes**: OpenSpec major bumps or CLI JSON protocol changes pause safely and ask for adaptation; incompatible optional Superpowers / grilling degrade with warnings and do not block core delivery. Run `SD doctor` after upgrading upstream (re-run `--sync` if upstream adds new skill names).
 
 > Detailed operations, isolated acceptance, and rollback instructions are in [MAINTENANCE.md](MAINTENANCE.md) (Chinese).
@@ -42,9 +42,9 @@ New changes use **automatic quality checks** by default. The agent works from th
 ```mermaid
 flowchart LR
     NEW["Unregistered"] -->|SD new| DRAFT["DRAFT<br/>SD plan"]
-    DRAFT -->|SD request A| IMPL["IMPLEMENTING<br/>TDD / review / done"]
+    DRAFT -->|Planning Check A: SD request A| IMPL["IMPLEMENTING<br/>TDD / review / done"]
     IMPL -->|All tasks done| VERIFY["VERIFYING<br/>final evidence & preview"]
-    VERIFY -->|SD request B| ACC["READY_TO_ARCHIVE"]
+    VERIFY -->|Delivery Check B: SD request B| ACC["READY_TO_ARCHIVE"]
     ACC -->|SD archive| ARCH["ARCHIVING<br/>Apply & recover"]
     ARCH -->|Verified| DONE["ARCHIVED<br/>SD audit"]
 ```
@@ -197,7 +197,7 @@ SD new my-change --target src/label.mjs --target src/label.test.mjs
 # 1. Fetch OpenSpec templates/rules step-by-step and write proposal / design / specs / tasks
 SD plan my-change
 
-# 2. Validate the plan and scope
+# 2. Planning Check (A): validate the plan and scope
 SD request my-change A
 SD next my-change
 
@@ -210,7 +210,7 @@ SD package my-change                                          # optional: inspec
 SD review my-change 1.1 --kind self --file .superpowers/sdd/review-1.1.md
 SD done my-change 1.1
 
-# 4. Final verification & isolated merge preview (re-run original command, or prove file coverage via JUnit/Jest report)
+# 4. Final verification, isolated merge preview & Delivery Check (B) (re-run original command, or prove file coverage via JUnit/Jest report)
 SD test my-change final -- node --test src/label.test.mjs
 SD review my-change final --kind self --file .superpowers/sdd/review-final.md
 SD preview my-change                                          # edit merged main specs only inside the returned copy directory

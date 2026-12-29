@@ -4,7 +4,7 @@
 
 > **集成 OpenSpec、Superpowers 与 grilling 的生产级工作流** —— 以 **Spec 作为唯一权威事实（Single Source of Truth）**，面向多 AI 编程 Agent（**Claude Code**、**Codex**、**Antigravity**），旨在成为稳定、可审计、可跨会话接续的生产级开发工具。
 
-新交付默认使用**自动质量门禁**。Agent 按 OpenSpec 主规格推进规划、TDD、审查、验证和归档。A 检查计划与范围，B 检查证据与冻结预览。检查通过就继续处理用户要求的阶段，只有业务歧义、重要风险或确需用户决定时才在会话里提问。
+新交付默认使用**自动质量门禁**。Agent 按 OpenSpec 主规格推进规划、TDD、审查、验证和归档。A（**规划校验**）核验计划、范围与验收条件，B（**交付校验**）核验测试、审查、最终快照与冻结预览。两者是自动质量门禁，不是人工审批；命令中的 A/B 与状态值保持兼容。检查通过就继续处理用户要求的阶段，只有业务歧义、重要风险或确需用户决定时才在会话里提问。
 
 - **无需配置审批入口**。Codex、Claude Code 和 Antigravity 复用同一控制器。默认流程无需 Swift、系统认证、手填依据、专有提问钩子、SSH 或额外服务。
 - **升级**。旧实例及缺少模式字段的历史记录保留原独立审批规则。先用原版本完成在途交付，再预览并同步安装。新实例默认 `auto`，即使同项目有严格审批历史。需要人工审批时显式执行 `SD new ID --approval-mode strict`，创建后不可切换。
@@ -12,7 +12,7 @@
 
 > [!NOTE]
 > **上游升级兼容性**：本工具不 fork 也不捆绑上游源码，而是通过版本校验与真实能力探测对接。
-> - **小版本 / 正文更新**：同主版本内（OpenSpec `2.x` ≥ `2.4.2`、Superpowers `7.x` ≥ `7.1.0`）及 grilling 正文更新经 `SD doctor` 探测通过后自动放行，不打断在途变更（若规划指令变化，检查 A 前会提示 `revise A` 核对）。
+> - **小版本 / 正文更新**：同主版本内（OpenSpec `2.x` ≥ `2.4.2`、Superpowers `7.x` ≥ `7.1.0`）及 grilling 正文更新经 `SD doctor` 探测通过后自动放行，不打断在途变更（若规划指令变化，规划校验前会提示 `revise A` 核对）。
 > - **跨主版本 / 破坏性变更**：OpenSpec 跨主版本或 CLI JSON 协议变化会安全暂停并提示适配；可选的 Superpowers / grilling 不兼容仅降级告警，不阻塞核心交付。升级上游后建议运行 `SD doctor` 复查（若上游新增技能名，重跑 `--sync` 同步防冲突规则）。
 
 > 详细运维、隔离验收与回滚手册见 [MAINTENANCE.md](MAINTENANCE.md)。
@@ -42,9 +42,9 @@
 ```mermaid
 flowchart LR
     NEW["未登记"] -->|SD new| DRAFT["DRAFT<br/>SD plan"]
-    DRAFT -->|SD request A| IMPL["IMPLEMENTING<br/>TDD / review / done"]
+    DRAFT -->|规划校验 A：SD request A| IMPL["IMPLEMENTING<br/>TDD / review / done"]
     IMPL -->|全部任务 done| VERIFY["VERIFYING<br/>final 证据与 preview"]
-    VERIFY -->|SD request B| ACC["READY_TO_ARCHIVE"]
+    VERIFY -->|交付校验 B：SD request B| ACC["READY_TO_ARCHIVE"]
     ACC -->|SD archive| ARCH["ARCHIVING<br/>事务落盘与恢复"]
     ARCH -->|校验完成| DONE["ARCHIVED<br/>SD audit"]
 ```
@@ -195,7 +195,7 @@ SD new my-change --target src/label.mjs --target src/label.test.mjs
 # 1. 按依赖顺序逐项获取 OpenSpec 模板与规则并编写产物（proposal / design / specs / tasks）
 SD plan my-change
 
-# 2. 自动核验计划与范围
+# 2. 规划校验 A：自动核验计划与范围
 SD request my-change A
 SD next my-change
 
@@ -207,7 +207,7 @@ SD package my-change                                          # 可选：先查�
 SD review my-change 1.1 --kind self --file .superpowers/sdd/review-1.1.md
 SD done my-change 1.1
 
-# 4. 最终验证与 B 前隔离合并预览（重跑原命令，或通过 JUnit/Jest 报告证明覆盖目标文件）
+# 4. 最终验证、隔离合并预览与交付校验 B（重跑原命令，或通过 JUnit/Jest 报告证明覆盖目标文件）
 SD test my-change final -- node --test src/label.test.mjs
 SD review my-change final --kind self --file .superpowers/sdd/review-final.md
 SD preview my-change                                          # 仅在返回的 copy 目录编辑合并后的主规格

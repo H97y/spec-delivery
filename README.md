@@ -39,17 +39,51 @@
 
 ## 交付状态机与流程总览
 
+### 默认模式：自动质量校验
+
+实线为正常流转及阶段内修复重试，虚线为显式修订或事务恢复。A/B 为强制质量校验，不是人工审批。
+
 ```mermaid
-flowchart LR
-    NEW["未登记"] -->|SD new| DRAFT["DRAFT<br/>SD plan"]
-    DRAFT -->|规划校验 A：SD request A| IMPL["IMPLEMENTING<br/>TDD / review / done"]
-    IMPL -->|全部任务 done| VERIFY["VERIFYING<br/>final 证据与 preview"]
-    VERIFY -->|交付校验 B：SD request B| ACC["READY_TO_ARCHIVE"]
-    ACC -->|SD archive| ARCH["ARCHIVING<br/>事务落盘与恢复"]
-    ARCH -->|校验完成| DONE["ARCHIVED<br/>SD audit"]
+flowchart TD
+    NEW["未登记"] -->|"SD new"| DRAFT["DRAFT<br/>SD plan：规划产物"]
+    DRAFT --> A{"规划校验 A<br/>SD request A"}
+    A -->|"不通过：完善并重验"| DRAFT
+    A -->|"通过"| IMPL["IMPLEMENTING<br/>当前任务：RED → 实现 → GREEN → 审查"]
+    IMPL --> TASK{"任务证据与审查<br/>SD done"}
+    TASK -->|"失败：修复、重测、重审"| IMPL
+    TASK -->|"通过：还有任务"| IMPL
+    TASK -->|"全部任务通过"| VERIFY["VERIFYING<br/>最终回归、审查、隔离预览"]
+    VERIFY --> B{"交付校验 B<br/>SD request B"}
+    B -->|"不通过：修复候选或补证据"| VERIFY
+    B -->|"通过：冻结预览"| READY["READY_TO_ARCHIVE"]
+    READY -->|"SD archive"| ARCH["ARCHIVING<br/>事务落盘"]
+    ARCH -->|"完成"| DONE["ARCHIVED<br/>SD audit"]
+
+    IMPL -.->|"规划或范围变化：revise A"| DRAFT
+    VERIFY -.->|"规划或范围变化：revise A"| DRAFT
+    READY -.->|"候选或预览变化：revise B"| VERIFY
+    READY -.->|"规划或范围变化：revise A"| DRAFT
+    ARCH -.->|"中断：核对事务并执行同一 archive"| ARCH
+    ARCH -.->|"仅确认零落盘后：revise B"| VERIFY
 ```
 
-- **检查失败**。范围、规划或规则变化用 `SD revise ID A`。候选或预览变化用 `SD revise ID B`。严格模式另有 `AWAITING_A`、`AWAITING_B` 和 `ACCEPTED`。
+### 失败处理与接续
+
+| 场景 | 恢复策略 |
+| --- | --- |
+| A 前规划缺失或校验失败 | 完善产物、验收条件及范围，重跑 `SD request ID A`；未通过不得进入实施 |
+| 任务或最终测试失败、超时、审查阻塞 | 当前阶段内诊断修复、重跑对应测试与审查；临时故障可重试，实际缺陷先修复。控制器阻断并提示下一步，Agent 主动重试，不盲目自动重跑 |
+| 规划、规则、范围或验证声明变化 | `SD revise ID A` 回到 DRAFT，重新核验规划；当前实现保守地重置任务进度与有效证据引用，不表示丢弃工作树代码 |
+| B 已通过后候选或预览变化 | `SD revise ID B` 保留 A 与已完成任务，回到 VERIFYING 重验最终证据和隔离预览；不能用于更改任务范围 |
+| 归档中断 | `SD next ID` 核对事务后继续同一 `SD archive ID`；仅经核验零落盘事务可安全退出并修订；已有写入时不得重置 |
+| 上下文压缩、客户端切换或会话中断 | `SD next ID` 读取持久状态及下一步；正常交接用 `SD release ID` → `SD claim ID`，失联则走独立接管认证；不得跳过已有校验 |
+| 新业务歧义、重大风险或必要取舍 | 在会话内向用户提问；根据结论保持当前阶段或修订 A，不把用户回复当作跳过质量校验的凭据 |
+| 已归档后需要继续修改 | 保留原归档和收据；行为不变的局部修复按项目规则验证，新增业务契约使用新变更，不重开已归档实例 |
+
+### 可选严格模式（strict）
+
+只有创建时显式选择 `--approval-mode strict` 的新实例及旧严格实例才使用独立审批。A/B 校验照常执行，通过校验后分别等待 `AWAITING_A`、`AWAITING_B` 的人类认证决定；A 获批进入实施，B 获批进入 `ACCEPTED` 后归档；拒绝、撤回未消费的决定或要求调整范围时按对应 A/B 修订重验。默认 auto 不经过这些等待状态，失联接管认证保持独立。
+
 - **授权边界**：专用分支不自动授予 `git commit`、`merge`、`push`、部署或清理权限。
 - **轻量例外**：只读问答、纯文档、纯样式、仅补测和不改变行为的低风险局部修改不启动交付流程，按项目规则直接验证。
 

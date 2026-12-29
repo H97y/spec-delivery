@@ -39,17 +39,51 @@ New changes use **automatic quality checks** by default. The agent works from th
 
 ## Delivery State Machine
 
+### Default mode: automatic quality checks
+
+Solid arrows show normal progression and in-stage repair/retry; dashed arrows show explicit revision or transaction recovery. A/B are mandatory quality checks, not human approvals.
+
 ```mermaid
-flowchart LR
-    NEW["Unregistered"] -->|SD new| DRAFT["DRAFT<br/>SD plan"]
-    DRAFT -->|Planning Check A: SD request A| IMPL["IMPLEMENTING<br/>TDD / review / done"]
-    IMPL -->|All tasks done| VERIFY["VERIFYING<br/>final evidence & preview"]
-    VERIFY -->|Delivery Check B: SD request B| ACC["READY_TO_ARCHIVE"]
-    ACC -->|SD archive| ARCH["ARCHIVING<br/>Apply & recover"]
-    ARCH -->|Verified| DONE["ARCHIVED<br/>SD audit"]
+flowchart TD
+    NEW["Unregistered"] -->|"SD new"| DRAFT["DRAFT<br/>SD plan: planning artifacts"]
+    DRAFT --> A{"Planning Check A<br/>SD request A"}
+    A -->|"Fail: refine and recheck"| DRAFT
+    A -->|"Pass"| IMPL["IMPLEMENTING<br/>Current task: RED → implement → GREEN → review"]
+    IMPL --> TASK{"Task evidence and review<br/>SD done"}
+    TASK -->|"Fail: repair, retest, review"| IMPL
+    TASK -->|"Pass: more tasks"| IMPL
+    TASK -->|"All tasks pass"| VERIFY["VERIFYING<br/>Final regression, review, isolated preview"]
+    VERIFY --> B{"Delivery Check B<br/>SD request B"}
+    B -->|"Fail: repair candidate or evidence"| VERIFY
+    B -->|"Pass: freeze preview"| READY["READY_TO_ARCHIVE"]
+    READY -->|"SD archive"| ARCH["ARCHIVING<br/>Apply transaction"]
+    ARCH -->|"Complete"| DONE["ARCHIVED<br/>SD audit"]
+
+    IMPL -.->|"Plan/scope changes: revise A"| DRAFT
+    VERIFY -.->|"Plan/scope changes: revise A"| DRAFT
+    READY -.->|"Candidate/preview changes: revise B"| VERIFY
+    READY -.->|"Plan/scope changes: revise A"| DRAFT
+    ARCH -.->|"Interrupted: verify and rerun same archive"| ARCH
+    ARCH -.->|"Only verified zero writes: revise B"| VERIFY
 ```
 
-- **Failed checks.** Use `SD revise ID A` for scope, plan or rule changes and `SD revise ID B` for candidate or preview changes. Strict mode retains `AWAITING_A`, `AWAITING_B` and `ACCEPTED`.
+### Failure handling and resumption
+
+| Situation | Recovery strategy |
+| --- | --- |
+| Incomplete planning or Check A fails | Complete artifacts, acceptance criteria and scope; rerun `SD request ID A`. No implementation before passing |
+| Task or final tests fail, time out, or review blocks | Diagnose, repair, retest and review within the current stage. Retry transient failures; fix actual defects first. The controller blocks and guides the next step; the agent retries instead of blindly rerunning automatically |
+| Planning, rules, scope or declared checks change | `SD revise ID A` returns to DRAFT for revalidation. The current conservative implementation resets task progress and active evidence references, not worktree code |
+| Candidate or preview changes after B passes | `SD revise ID B` retains A and completed tasks, returns to VERIFYING, and rechecks final evidence and isolated preview. It cannot change task scope |
+| Archive interruption | Inspect the transaction via `SD next ID` and resume with the same `SD archive ID`. Only a verified zero-write transaction can exit safely for revision; do not reset after any writes |
+| Context compaction, client change or session interruption | `SD next ID` reads persisted state and the next action. Normal handoff is `SD release ID` → `SD claim ID`; lost-session takeover requires separate authentication. Do not skip existing checks |
+| New business ambiguity, material risk or necessary decision | Ask in conversation; continue the current stage or revise A according to the answer. A chat response cannot bypass quality checks |
+| Further work after archival | Preserve the archive and receipt. Verify behavior-preserving local fixes under project rules; a new business contract requires a new change, not reopening an archived instance |
+
+### Optional strict mode
+
+Only new instances explicitly created with `--approval-mode strict` and legacy strict instances use independent approvals. A/B checks still run; after checks pass, the instance waits for authenticated human decisions in `AWAITING_A` and `AWAITING_B`. A approval enables implementation; B approval enables archive from `ACCEPTED`. Rejected or unconsumed revoked decisions, or scope-change requests, require the corresponding A/B revision and recheck. Default auto skips these waiting states; lost-session takeover authentication remains separate.
+
 - **Authorization boundary**: Dedicated branches never implicitly grant `git commit`, `merge`, `push`, deploy, or cleanup permissions.
 - **Lightweight exceptions**: Read-only Q&A, pure docs, pure styling, test-only changes, and low-risk behavior-preserving local edits do not enter the delivery workflow and are verified directly under project rules.
 

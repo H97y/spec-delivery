@@ -3,7 +3,16 @@
 set -eu
 umask 077
 source_dir="$(cd "$(dirname "$0")/.." && pwd -P)"
-python_bin="$(python3 -c 'import sys;print(sys.executable)')"
+python_bin=""
+for cand in python3 python; do
+  if command -v "$cand" >/dev/null 2>&1; then
+    if "$cand" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 9) else 1)' >/dev/null 2>&1; then
+      python_bin="$("$cand" -c 'import sys;print(sys.executable)')"
+      break
+    fi
+  fi
+done
+[ -n "$python_bin" ] || { printf '%s\n' "未找到可用的 Python 3.9+（已探测 python3 与 python）" >&2; exit 1; }
 trial="$(mktemp -d)"
 cd "$trial"
 trial="$(pwd -P)"

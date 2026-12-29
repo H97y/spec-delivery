@@ -60,9 +60,24 @@ flowchart LR
 
 | 依赖 | 要求 | 说明 |
 | --- | --- | --- |
-| **Python** | 3.9+ | 仅使用标准库，无额外 `pip` 依赖 |
-| **Git** | 常用现代版本 | 交付写操作须在专用分支（非 `main` / `master` / detached HEAD）上进行 |
-| **macOS + Swift** | Xcode Command Line Tools | 独立审批队列 `Approval.swift` 依赖 AppKit 与 `LocalAuthentication`；其他平台仍可运行只读查询与 `SD doctor`，无本机审批端时停在待审阶段 |
+| **Python** | 3.9+ | 仅使用标准库，无额外 `pip` 依赖；入口脚本自动探测 `python3` → `python`（Windows 另支持 `py -3`） |
+| **Git** | 常用现代版本 | 交付写操作须在专用分支（非 `main` / `master` / detached HEAD）上进行；Windows 建议通过 `.gitattributes` 将 `openspec/**` 固定为 LF |
+| **独立审批端** | 按平台自动选择 | **macOS**：Swift（AppKit + `LocalAuthentication`）；**Linux 桌面**：`tkinter` + `pkexec`（polkit）；**Windows 桌面**：`tkinter` + Windows Hello（PowerShell WinRT）。缺图形会话或认证后端时 `SD doctor` 标 `blocked(...)` 并停在待审阶段 |
+
+### 多平台兼容说明
+
+跨平台差异全部收口在安装器与 `skill/scripts/platform_compat.py` 内部，**不增加模型常驻上下文（`SKILL.md` 与全局路由 `RULE` 保持零膨胀）**。
+
+| 平台 | 安装入口 | 文件锁 / 目录链接 / 权限 | 独立审批端 | 当前验证状态 |
+| --- | --- | --- | --- | --- |
+| **macOS** | `install.sh`（`sh`/`bash`/`zsh`） | `fcntl.flock` / 符号链接 / `uid + 0700` | `Approval.swift`（AppKit + `LocalAuthentication`） | 自动回归 34/34、`swiftc -typecheck`、`--check` 已通过；真实系统认证弹窗待桌面实测 |
+| **Linux** | `install.sh`（`sh`/`bash`/`zsh`） | `fcntl.flock` / 符号链接 / `uid + 0700` | `approval_linux.py`（`tkinter` + `pkexec` polkit，需图形会话） | 后端探测与共享审批核心单测通过；真机 `polkit` 弹窗待实测 |
+| **Windows（WSL2，推荐）** | `install.sh` | 同 Linux（完整 POSIX 环境） | 同 Linux（无图形会话时停在待审阶段） | 建议优先使用 WSL2 获得完整 POSIX 体验 |
+| **Windows（原生）** | `install.ps1`（PowerShell 5.1+ / 7+） | `msvcrt.locking` / 无权限时回退 NTFS 目录联接 / 尽力收紧 `icacls` | `approval_windows.py`（`tkinter` + Windows Hello / `UserConsentVerifier`） | 后端探测与共享审批核心单测通过；`pwsh` 语法解析与真机认证/文件锁待实测 |
+
+- **Python 解释器探测**：`install.sh`、`prepare_acceptance.sh` 与 `Approval.swift` 按 `python3` → `python` 自动回退并校验版本 `>= 3.9`；`install.ps1` 按 `py -3` → `python3` → `python` 探测。若本机只有 `python`（3.9+），手工执行本文档命令时将 `python3` 替换为 `python` 即可。
+- **换行符提示（Windows）**：建议在目标项目 `.gitattributes` 中添加 `openspec/** text eol=lf`，避免 `core.autocrlf` 导致字节摘要校验差异。
+- **降级原则**：无图形会话或缺少系统认证后端时，`SD doctor` 明确标 `blocked(...)` 并停在待审阶段，绝不降级为终端 `y/n` 确认或无认证回环 HTTP。
 
 ### 2. 上游技能与工具依赖
 
@@ -220,7 +235,8 @@ SD hook --install                                             # 可选：安装�
 
 ```text
 spec-delivery/
-├── install.sh                    # 一键全局安装 / 单项目软链挂载入口
+├── install.sh                    # POSIX（sh/bash/zsh）全局安装 / 单项目挂载入口
+├── install.ps1                   # Windows PowerShell 安装 / 单项目挂载入口
 ├── manage.py                     # 预览、部署、项目挂载、检查、grilling 更新、备份与安全回滚
 ├── README.md                     # 本说明文档
 ├── MAINTENANCE.md                # 维护、隔离验收、故障排查与发布回滚手册
@@ -236,7 +252,11 @@ spec-delivery/
 │   └── scripts/
 │       ├── sd.py                 # 主控制器 CLI
 │       ├── state.py              # 项目/实例状态、文件锁与工作区快照
+│       ├── platform_compat.py    # 跨平台兼容薄抽象（锁、权限、原子写、联接、审批后端）
 │       ├── approval.py           # 只读审批查询与请求提交
+│       ├── approval_core.py      # 独立审批队列共享核心（无命令行批准参数）
+│       ├── approval_linux.py     # Linux 桌面审批队列（tkinter + polkit/pkexec）
+│       ├── approval_windows.py   # Windows 桌面审批队列（tkinter + Windows Hello）
 │       ├── Approval.swift        # macOS 独立审批队列（AppKit + LocalAuthentication）
 │       ├── native.py             # 上游依赖探测与兼容性指纹
 │       ├── check.py              # OpenSpec 增量、场景映射与任务表校验

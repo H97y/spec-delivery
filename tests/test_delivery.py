@@ -2019,6 +2019,184 @@ sd.main()
         self.assertTrue(caps["sync"].startswith("blocked"))
         self.assertTrue(caps["archive"].startswith("blocked"))
 
+    def test_cross_platform_python_fallback_and_installers(self):
+        """跨平台解释器回退：仅含 python（无 python3）及旧版 python3 (3.8) 时自动回退到合格 python 3.9+。"""
+        installer = str(SOURCE / "install.sh")
+        proj = self.base / "py-fallback-proj"
+        proj.mkdir()
+
+        # 1. 仅有 python（无 python3）的隔离 PATH。
+        bin_only_py = self.base / "bin-only-py"
+        bin_only_py.mkdir()
+        (bin_only_py / "python").symlink_to(sys.executable)
+        for tool in ("sh", "bash", "zsh", "swift", "git", "dirname", "pwd", "cd", "cat", "tr", "printf", "env"):
+            found = shutil.which(tool)
+            if found:
+                dst = bin_only_py / tool
+                if not dst.exists():
+                    dst.symlink_to(found)
+        env_only_py = {**self.env, "PATH": str(bin_only_py)}
+        for sh_bin in [s for s in ("sh", "bash", "zsh") if shutil.which(s)]:
+            r = subprocess.run(
+                [sh_bin, installer, "--project", str(proj), "--dry-run"],
+                env=env_only_py,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r.returncode, 0, (sh_bin, r.stdout, r.stderr))
+            self.assertIn("仅预览，未改文件", r.stdout)
+
+        # Approval.swift --check 在仅有 python 时正常通过。
+        if shutil.which("swift"):
+            self.plan("--target", "page.txt")
+            a = self.call("request", "A")
+            chk = subprocess.run(
+                ["swift", str(SOURCE / "skill/scripts/Approval.swift"), "--check", a["request"]],
+                cwd=self.repo,
+                env=env_only_py,
+                capture_output=True,
+                text=True,
+                timeout=90,
+            )
+            self.assertEqual(chk.returncode, 0, chk.stdout + chk.stderr)
+
+        # 2. python3 指向旧版本（退出 1）而 python 合格时，install.sh 跳过 python3 回退 python。
+        bin_old_py3 = self.base / "bin-old-py3"
+        bin_old_py3.mkdir()
+        fake_py3 = bin_old_py3 / "python3"
+        fake_py3.write_text("#!/bin/sh\nexit 1\n")
+        fake_py3.chmod(0o755)
+        (bin_old_py3 / "python").symlink_to(sys.executable)
+        r2 = subprocess.run(
+            ["sh", installer, "--project", str(proj), "--dry-run"],
+            env={**self.env, "PATH": f"{bin_old_py3}:/usr/bin:/bin"},
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+        self.assertIn("仅预览，未改文件", r2.stdout)
+
+        # 3. 两者均不合格时清晰报错退出 1。
+        bin_none = self.base / "bin-none"
+        bin_none.mkdir()
+        fake_bad = bin_none / "python3"
+        fake_bad.write_text("#!/bin/sh\nexit 1\n")
+        fake_bad.chmod(0o755)
+        r3 = subprocess.run(
+            ["/bin/sh", installer, "--project", str(proj), "--dry-run"],
+            env={**self.env, "PATH": f"{bin_none}:/nonexistent"},
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(r3.returncode, 0)
+        self.assertIn("未找到可用的 Python 3.9+", r3.stderr)
+
+    def test_cross_platform_compat_and_approval_core(self):
+        """跨平台抽象层、三端审批后端探测、approval_core 安全校验与零上下文膨胀守卫。"""
+        sys.path.insert(0, str(SOURCE / "skill/scripts"))
+        import approval_core
+        import approval_linux
+        import approval_windows
+        import platform_compat
+
+        scripts = SOURCE / "skill/scripts"
+        # shell_quote_argv
+        self.assertEqual(
+            platform_compat.shell_quote_argv(["pwsh", "C:\\space dir\\a'b.py"], platform="win32"),
+            "& 'pwsh' 'C:\\space dir\\a''b.py'",
+        )
+        self.assertEqual(
+            platform_compat.shell_quote_argv(["swift", "/tmp/space dir/Approval.swift"], platform="darwin"),
+            "swift '/tmp/space dir/Approval.swift'",
+        )
+
+        # approval_backend 覆盖 darwin / linux / win32 全部可用与缺失分支。
+        self.assertTrue(
+            platform_compat.approval_backend(scripts, platform="darwin", which=lambda x: "/usr/bin/swift")["supported"]
+        )
+        self.assertTrue(
+            platform_compat.approval_backend(scripts, platform="darwin", which=lambda x: None)["capability"].startswith("blocked")
+        )
+        linux_ok = platform_compat.approval_backend(
+            scripts, platform="linux", which=lambda x: "/usr/bin/pkexec" if x == "pkexec" else None, has_tk=True, env={"DISPLAY": ":0"}
+        )
+        self.assertTrue(linux_ok["supported"])
+        self.assertEqual(linux_ok["capability"], "needs_manual_verify(Linux/polkit)")
+        linux_no_disp = platform_compat.approval_backend(
+            scripts, platform="linux", which=lambda x: "/usr/bin/pkexec" if x == "pkexec" else None, has_tk=True, env={}
+        )
+        self.assertFalse(linux_no_disp["supported"])
+        self.assertIn("图形会话", linux_no_disp["capability"])
+        linux_no_pk = platform_compat.approval_backend(
+            scripts, platform="linux", which=lambda x: None, has_tk=False, env={"WAYLAND_DISPLAY": "wayland-0"}
+        )
+        self.assertFalse(linux_no_pk["supported"])
+        self.assertIn("pkexec", linux_no_pk["capability"])
+        self.assertIn("tkinter", linux_no_pk["capability"])
+
+        win_ok = platform_compat.approval_backend(
+            scripts, platform="win32", which=lambda x: "pwsh.exe" if x == "pwsh" else None, has_tk=True
+        )
+        self.assertTrue(win_ok["supported"])
+        self.assertEqual(win_ok["capability"], "needs_manual_verify(Windows/Hello)")
+        win_miss = platform_compat.approval_backend(scripts, platform="win32", which=lambda x: None, has_tk=False)
+        self.assertFalse(win_miss["supported"])
+        self.assertIn("PowerShell", win_miss["capability"])
+        self.assertIn("tkinter", win_miss["capability"])
+
+        # 非法参数（包括任何自批参数）必须返回 2。
+        self.assertEqual(approval_linux.main(["--approved", "deadbeef"]), 2)
+        self.assertEqual(approval_windows.main(["--approved", "deadbeef"]), 2)
+
+        # approval_core 端到端安全协议测试。
+        put(self.repo / "unrelated", "原有任务")
+        self.plan("--target", "page.txt", "--exclude", "unrelated=原有任务")
+        a = self.call("request", "A")
+        entry_path = self.store / "queue" / (a["request"] + ".json")
+        from unittest.mock import patch
+
+        orig_cwd = os.getcwd()
+        try:
+            os.chdir(self.repo)
+            with patch.dict(os.environ, self.env, clear=True):
+                self.assertEqual(approval_core.run_check_mode(self.store, a["request"], self.sd, lambda: True), 0)
+                self.assertEqual(approval_core.run_check_mode(self.store, a["request"], self.sd, lambda: False), 1)
+                pending, decided = approval_core.load_entries(self.store)
+                self.assertEqual(len(pending), 1)
+                self.assertEqual(len(decided), 0)
+                first = approval_core.inspect_request(a, self.sd)
+                # 非法 rescope 路径必须拒绝。
+                with self.assertRaises(ValueError):
+                    approval_core.validate_and_write_decision(
+                        self.store, entry_path, "rescope", "bad-path", first, self.sd, lambda r: None
+                    )
+                # 认证期间工作区变化 -> 第二次 inspect 拦截。
+                def drift_auth(_reason):
+                    put(self.repo / "page.txt", "审阅期间改动")
+
+                with self.assertRaisesRegex(ValueError, "无法核对原请求|审阅期间内容变化"):
+                    approval_core.validate_and_write_decision(
+                        self.store, entry_path, "approved", "ok", first, self.sd, drift_auth
+                    )
+                put(self.repo / "page.txt", "首页")
+                # 正常通过后原子写入，且重复批准被拒绝（create_only）。
+                res = approval_core.validate_and_write_decision(
+                    self.store, entry_path, "approved", "ok", first, self.sd, lambda r: None
+                )
+                self.assertEqual(res["decision"], "approved")
+                with self.assertRaises(ValueError):
+                    approval_core.validate_and_write_decision(
+                        self.store, entry_path, "approved", "ok", first, self.sd, lambda r: None
+                    )
+        finally:
+            os.chdir(orig_cwd)
+
+        # 零上下文膨胀守卫：SKILL.md 与 manage.py RULE 保持紧凑精简。
+        self.assertLessEqual(len((SOURCE / "skill/SKILL.md").read_bytes()), 2048)
+        manage_text = (SOURCE / "manage.py").read_text(encoding="utf-8")
+        rule_block = manage_text.split('RULE = """', 1)[1].split('"""', 1)[0]
+        self.assertLessEqual(len(rule_block.encode("utf-8")), 512)
+
 
 if __name__ == "__main__":
     unittest.main()

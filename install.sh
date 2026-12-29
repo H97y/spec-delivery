@@ -35,6 +35,19 @@ die_arg() {
   exit 2
 }
 
+find_python() {
+  for cand in python3 python; do
+    if command -v "$cand" >/dev/null 2>&1; then
+      if "$cand" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 9) else 1)' >/dev/null 2>&1; then
+        printf '%s\n' "$cand"
+        return 0
+      fi
+    fi
+  done
+  printf '%s\n' "未找到可用的 Python 3.9+（已探测 python3 与 python）" >&2
+  return 1
+}
+
 parse_multi() {
   raw="$1"
   out=""
@@ -182,29 +195,31 @@ if [ "$has_dry_run" -eq 1 ]; then
   esac
 fi
 
+py_bin="$(find_python)" || exit 1
+
 if [ "$has_project" -eq 1 ]; then
   [ "$has_clients" -eq 0 ] || die_arg "--project 不能与 --clients 同时使用"
   [ "$has_offline" -eq 0 ] || die_arg "--project 不支持与 --offline 组合"
   if [ "$has_dry_run" -eq 1 ]; then
-    exec python3 -B "$here/manage.py" --link-project "$project_path" --dry-run
+    exec "$py_bin" -B "$here/manage.py" --link-project "$project_path" --dry-run
   fi
-  exec python3 -B "$here/manage.py" --link-project "$project_path"
+  exec "$py_bin" -B "$here/manage.py" --link-project "$project_path"
 fi
 
 if [ "$action" = "update-grilling" ]; then
   [ "$has_clients" -eq 0 ] || die_arg "--update-grilling 只更新私有 grilling 副本，不能与 --clients 同时使用"
   [ "$has_offline" -eq 0 ] || die_arg "--update-grilling 不能与 --offline 同时使用"
   if [ "$has_dry_run" -eq 1 ]; then
-    exec python3 -B "$here/manage.py" --update-grilling --dry-run
+    exec "$py_bin" -B "$here/manage.py" --update-grilling --dry-run
   fi
-  exec python3 -B "$here/manage.py" --update-grilling
+  exec "$py_bin" -B "$here/manage.py" --update-grilling
 fi
 
 if [ "$action" = "list" ] || [ "$action" = "check" ] || [ "$action" = "rollback" ]; then
   set -- "--$action"
   [ "$has_clients" -eq 0 ] || set -- "$@" --clients "$clients"
   [ "$has_offline" -eq 0 ] || set -- "$@" --offline
-  exec python3 -B "$here/manage.py" "$@"
+  exec "$py_bin" -B "$here/manage.py" "$@"
 fi
 
 if [ "$has_clients" -eq 1 ]; then
@@ -214,7 +229,7 @@ if [ "$has_clients" -eq 1 ]; then
     set -- --sync --clients "$clients"
   fi
   [ "$has_offline" -eq 0 ] || set -- "$@" --offline
-  exec python3 -B "$here/manage.py" "$@"
+  exec "$py_bin" -B "$here/manage.py" "$@"
 fi
 
 # 交互式选择，不默认修改全部客户端。
@@ -250,9 +265,9 @@ case "$choice" in
     IFS= read -r proj
     [ -n "$proj" ] || die_arg "项目路径不能为空"
     if [ "$has_dry_run" -eq 1 ]; then
-      exec python3 -B "$here/manage.py" --link-project "$proj" --dry-run
+      exec "$py_bin" -B "$here/manage.py" --link-project "$proj" --dry-run
     fi
-    exec python3 -B "$here/manage.py" --link-project "$proj"
+    exec "$py_bin" -B "$here/manage.py" --link-project "$proj"
     ;;
   0|"")
     printf '%s\n' "已取消，未修改任何文件。"
@@ -269,4 +284,4 @@ else
   set -- --sync --clients "$selected"
 fi
 [ "$has_offline" -eq 0 ] || set -- "$@" --offline
-exec python3 -B "$here/manage.py" "$@"
+exec "$py_bin" -B "$here/manage.py" "$@"

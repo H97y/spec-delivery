@@ -35,6 +35,13 @@ from native import (
     run,
     sha,
 )
+from platform_compat import (
+    create_dir_link,
+    is_junction,
+    is_link_or_junction,
+    remove_dir_link,
+    secure_private_dir,
+)
 
 SK = SHARED / "spec-delivery"
 LINK = CLAUDE / "skills/spec-delivery"
@@ -60,10 +67,14 @@ RESOURCES = (
     "references/plan.md",
     "references/run.md",
     "scripts/native.py",
+    "scripts/platform_compat.py",
     "scripts/check.py",
     "scripts/sd.py",
     "scripts/state.py",
     "scripts/approval.py",
+    "scripts/approval_core.py",
+    "scripts/approval_linux.py",
+    "scripts/approval_windows.py",
     "scripts/Approval.swift",
     "scripts/archive.py",
     "scripts/evidence.py",
@@ -91,10 +102,12 @@ OpenSpec 项目的业务契约变更、按交付流程及其接续只由 spec-de
 """
 
 
-# 区分不存在、普通文件字节和链接目标，便于恢复原状。只有 Claude 共享入口允许使用软链接。
+# 区分不存在、普通文件字节和链接目标，便于恢复原状。只有 Claude 共享入口允许使用软链接或目录联接。
 def readback(p):
-    if p.is_symlink():
+    if is_link_or_junction(p):
         need(p == LINK, f"拒绝改写符号链接 {p}")
+        if is_junction(p):
+            return "junction:" + str(p.resolve())
         return "link:" + os.readlink(p)
     if p.exists():
         need(p.is_file(), f"目标不是普通文件 {p}")
@@ -231,12 +244,15 @@ def allowed(p):
 def write(p, value, mode):
     need(allowed(p), f"不是本安装器管理的路径 {p}")
     if value is None:
-        p.unlink(missing_ok=True)
+        if is_link_or_junction(p):
+            remove_dir_link(p)
+        else:
+            p.unlink(missing_ok=True)
         return
     p.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     if isinstance(value, str):
-        need(p == LINK and value.startswith("link:"), "链接记录不一致")
-        p.symlink_to(value[5:], target_is_directory=True)
+        need(p == LINK and value.startswith(("link:", "junction:")), "链接记录不一致")
+        create_dir_link(p, value.split(":", 1)[1])
         return
     fd, tmp = tempfile.mkstemp(dir=p.parent)
     try:
@@ -244,7 +260,8 @@ def write(p, value, mode):
             stream.write(value)
             stream.flush()
             os.fsync(stream.fileno())
-        os.chmod(tmp, mode)
+        if sys.platform != "win32":
+            os.chmod(tmp, mode)
         os.replace(tmp, p)
     finally:
         Path(tmp).unlink(missing_ok=True)
@@ -254,12 +271,7 @@ def write(p, value, mode):
 def journal():
     if not HISTORY.exists():
         return []
-    need(
-        not HISTORY.is_symlink()
-        and HISTORY.stat().st_uid == os.getuid()
-        and not HISTORY.stat().st_mode & 0o077,
-        "备份目录必须为本人所有且仅本人可读写",
-    )
+    secure_private_dir(HISTORY, HISTORY)
     return sorted(HISTORY.glob("*/active.json"))
 
 
@@ -333,7 +345,7 @@ def rollback():
         if stamp(current) == r["old"]:
             continue
         before = r["old"]
-        if before is not None and not before.startswith("link:"):
+        if before is not None and not before.startswith(("link:", "junction:")):
             before = (index.parent / str(i)).read_bytes()
             need(sha(before) == r["old"], "备份文件校验失败")
         need(stamp(current) == r["new"], f"文件已在同步后被改动，停止以免覆盖 {p}。备份目录 {index.parent}")
@@ -371,8 +383,8 @@ def plan_link_project(target_dir):
         deepest = project
         for part in parts[:-1]:
             cur = cur / part
-            need(not cur.is_symlink(), f"拒绝通过符号链接父目录挂载 {cur}")
-            if cur.exists() or cur.is_symlink():
+            need(not is_link_or_junction(cur), f"拒绝通过符号链接父目录挂载 {cur}")
+            if cur.exists() or is_link_or_junction(cur):
                 need(cur.is_dir(), f"父路径不是目录，无法挂载 {cur}")
                 need(cur.resolve().is_relative_to(project), f"父目录越出项目边界 {cur}")
                 deepest = cur
@@ -381,7 +393,7 @@ def plan_link_project(target_dir):
                     dirs_to_create.append(cur)
                     seen_dirs.add(cur)
         need(os.access(deepest, os.W_OK | os.X_OK), f"目录缺少写入权限 {deepest}")
-        if dest.is_symlink():
+        if is_link_or_junction(dest):
             try:
                 resolved = dest.resolve()
             except OSError:
@@ -521,15 +533,15 @@ def apply_link_project(plan, dry_run=False):
             if already:
                 print("已挂载", dest)
                 continue
-            dest.symlink_to(raw_target, target_is_directory=True)
+            kind = create_dir_link(dest, raw_target)
             created_links.append(dest)
-            print("挂载", dest, "->", raw_target)
+            print("挂载" if kind.startswith("link:") else "挂载(联接)", dest, "->", raw_target)
     except BaseException:
         for link in reversed(created_links):
-            if link.is_symlink():
-                link.unlink(missing_ok=True)
+            if is_link_or_junction(link):
+                remove_dir_link(link)
         for d in reversed(created_dirs):
-            if d.is_dir() and not d.is_symlink():
+            if d.is_dir() and not is_link_or_junction(d):
                 try:
                     d.rmdir()
                 except OSError:

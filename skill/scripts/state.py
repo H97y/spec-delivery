@@ -2,7 +2,6 @@
 
 import contextlib
 import datetime
-import fcntl
 import json
 import os
 import re
@@ -13,6 +12,13 @@ import uuid
 from pathlib import Path
 
 from native import HOME, header, need, run, sha, signature
+from platform_compat import (
+    append_private_line,
+    atomic_write_bytes,
+    is_link_or_junction,
+    open_private_lock,
+    secure_private_dir,
+)
 
 ROOT = Path.cwd()
 BASE = HOME / ".local/state/spec-delivery"
@@ -80,7 +86,7 @@ def clean_path(name):
         f"非法路径 {name!r}",
     )
     path = ROOT / name
-    need(path.resolve() == path and not path.is_symlink(), f"拒绝链接或越界路径 {name}")
+    need(path.resolve() == path and not is_link_or_junction(path), f"拒绝链接或越界路径 {name}")
     return path
 
 
@@ -92,11 +98,7 @@ def change_id(name):
 
 
 def secure(folder):
-    need(folder.is_relative_to(BASE) and folder.resolve() == folder, "私有目录路径异常")
-    BASE.mkdir(mode=0o700, parents=True, exist_ok=True)
-    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-    for p in {BASE, folder}:
-        need(p.stat().st_uid == os.getuid() and not p.stat().st_mode & 0o077, "私有目录权限应为 0700")
+    secure_private_dir(folder, BASE)
 
 
 def load(path):
@@ -106,23 +108,7 @@ def load(path):
 
 def atomic(path, data, expected=None, create_only=False):
     # 工程文件使用写前摘要复核，意外冲突保留现场。
-    need(path.resolve() == path, "拒绝写入链接")
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    fd, name = tempfile.mkstemp(dir=path.parent)
-    try:
-        with os.fdopen(fd, "wb") as f:
-            f.write(data)
-            f.flush()
-            os.fsync(f.fileno())
-        if expected is not None:
-            need(file_hash(path) == expected, "写入前目标已变化")
-            os.chmod(name, path.stat().st_mode & 0o777)
-        if create_only:
-            os.link(name, path)
-        else:
-            os.replace(name, path)
-    finally:
-        Path(name).unlink(missing_ok=True)
+    atomic_write_bytes(path, data, expected_hash=expected, hash_fn=sha, create_only=create_only)
 
 
 def save(path, obj):
@@ -132,19 +118,12 @@ def save(path, obj):
 @contextlib.contextmanager
 def lock(directory, shared=False):
     secure(directory)
-    mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
-    with os.fdopen(
-        os.open(directory / ".lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600), "r+"
-    ) as handle:
-        try:
-            fcntl.flock(handle, mode | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise ValueError("有未结束的操作，禁止抢占")
+    with open_private_lock(directory / ".lock", shared=shared):
         yield
 
 
 def file_hash(path):
-    need(path.resolve() == path, "拒绝读取链接")
+    need(path.resolve() == path and not is_link_or_junction(path), "拒绝读取链接")
     if not path.exists():
         return None
     need(path.is_file(), f"不支持的文件 {path}")
@@ -152,11 +131,11 @@ def file_hash(path):
 
 
 def tree(directory):
-    need(directory.resolve() == directory, "目录不能为链接")
+    need(directory.resolve() == directory and not is_link_or_junction(directory), "目录不能为链接")
     return {
         p.relative_to(directory).as_posix(): file_hash(p)
         for p in sorted(directory.rglob("*"))
-        if p.is_symlink() or not p.is_dir()
+        if is_link_or_junction(p) or not p.is_dir()
     }
 
 
@@ -169,7 +148,7 @@ def is_managed_skill_mount(rel_path):
     if rel_path not in MANAGED_MOUNT_PATHS:
         return False
     p = ROOT / rel_path
-    if not p.is_symlink() or p.parent.resolve() != p.parent:
+    if not is_link_or_junction(p) or p.parent.resolve() != p.parent:
         return False
     if git("ls-files", "--", ":(literal)" + rel_path):
         return False
@@ -508,10 +487,7 @@ def write(s, event, **details):
     if event != "提交审批" or details.get("gate") != "takeover":
         s["lastWork"] = s["last"]
     save(path / "state.json", s)
-    with os.fdopen(
-        os.open(path / "events.jsonl", os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600), "a"
-    ) as log:
-        log.write(json.dumps(s["last"], ensure_ascii=False) + "\n")
+    append_private_line(path / "events.jsonl", json.dumps(s["last"], ensure_ascii=False) + "\n")
 
 
 def create(name):

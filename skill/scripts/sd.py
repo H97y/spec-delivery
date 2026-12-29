@@ -20,6 +20,7 @@ import audit
 import check
 import evidence
 import native
+import platform_compat
 from native import need, run, signature
 from state import (
     CHANGES,
@@ -507,12 +508,15 @@ def guide(s, details=False, offset=0, limit=20):
             if status == "pending":
                 if gate == "A":
                     need(workspace(s) == s["start"], "待批 A 工作区变化")
-                approval_script = str(Path(__file__).resolve().with_name("Approval.swift"))
-                queue_argv = ["swift", approval_script]
-                result["next"] = "请用户打开审批队列"
-                result["queueArgv"] = queue_argv
-                result["queue"] = shlex.join(queue_argv)
+                backend = platform_compat.approval_backend(Path(__file__).resolve().parent)
+                result["queueArgv"] = backend["argv"]
+                result["queue"] = backend["command"]
                 result["request"] = s["requests"][gate]["request"]
+                if backend["supported"]:
+                    result["next"] = "请用户打开审批队列"
+                else:
+                    result["approvalBlocked"] = backend["capability"]
+                    result["next"] = "当前环境无可用本机审批端，保留待审请求供具备系统认证的环境处理"
                 return result
         if "B" in s["requests"]:
             result.update(stage="ACCEPTED", next=f"SD archive {name}")

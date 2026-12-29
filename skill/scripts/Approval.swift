@@ -54,6 +54,33 @@ func isArchived(_ request: Object) -> Bool {
   return false
 }
 
+final class PythonCache: @unchecked Sendable { var name: String? }
+let cachedPython = PythonCache()
+
+func findPython() throws -> String {
+  if let existing = cachedPython.name { return existing }
+  for candidate in ["python3", "python"] {
+    let probe = Process()
+    probe.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+    probe.arguments = [
+      candidate, "-c", "import sys; raise SystemExit(0 if sys.version_info >= (3, 9) else 1)",
+    ]
+    probe.standardOutput = Pipe()
+    probe.standardError = Pipe()
+    do {
+      try probe.run()
+      probe.waitUntilExit()
+      if probe.terminationStatus == 0 {
+        cachedPython.name = candidate
+        return candidate
+      }
+    } catch {
+      continue
+    }
+  }
+  throw Problem(text: "未找到可用的 Python 3.9+（已探测 python3 与 python）")
+}
+
 func inspect(_ request: Object) throws -> Object {
   guard let root = request["root"] as? String,
     let change = request["change"] as? String,
@@ -62,9 +89,10 @@ func inspect(_ request: Object) throws -> Object {
   guard files.fileExists(atPath: root) else {
     throw Problem(text: "项目目录不存在：\(root)")
   }
+  let pythonBin = try findPython()
   let proc = Process()
   proc.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-  proc.arguments = ["python3", "-I", "-B", script.path, "inspect", change, id]
+  proc.arguments = [pythonBin, "-I", "-B", script.path, "inspect", change, id]
   proc.currentDirectoryURL = URL(fileURLWithPath: root)
   let outPipe = Pipe()
   let errPipe = Pipe()

@@ -278,7 +278,7 @@ def doctor():
             result["superpowersWarning"] = warning
         brief = root / "subagent-driven-development/scripts/task-brief" if root else None
         result["brief"] = "Superpowers 不可用，使用内置任务映射" if warning else "使用内置任务映射"
-        if brief and brief.is_file() and brief.resolve().is_relative_to(root.resolve()):
+        if brief and brief.is_file() and brief.resolve().is_relative_to(root.resolve()) and shutil.which("bash"):
             sample = trial / "tasks.md"
             sample.write_text(
                 "# Tasks\n\n## Global Constraints\n\nBOUND\n\n## 1. Test\n\n### Task 1.1: Alpha\n\n- [ ] 1.1 AC-01 Alpha\n\n### Task 1.2: Beta\n\n- [ ] 1.2 AC-02 Beta\n"
@@ -298,24 +298,27 @@ def doctor():
     _, g_status, g_warning = grilling_status()
     if g_warning:
         result["grillingWarning"] = g_warning
+    from platform_compat import approval_backend
+
+    backend = approval_backend(Path(__file__).resolve().parent)
     has_sync = "openspec-sync-specs" in result["methods"]
-    has_swift = sys.platform == "darwin" and bool(shutil.which("swift"))
     impl_cap = (
         "ok"
         if root
         else ("degraded(Superpowers 不可用，使用内置流程)" if result.get("superpowersWarning") else "ok(内置流程)")
     )
     result.update(
+        platform=sys.platform,
         grilling="grilling" in result["methods"],
         grillingStatus=g_status,
         planning="ok",
         sync=has_sync,
-        approval="需实测系统认证" if has_swift else "无本机审批端，只可等待",
+        approval=backend["label"],
         capabilities=dict(
             planning="ok",
             implement=impl_cap,
             sync="ok" if has_sync else "blocked(缺少 openspec-sync-specs)",
-            approval="needs_manual_verify(macOS)" if has_swift else "blocked(无本机审批端)",
+            approval=backend["capability"],
             archive="ok" if has_sync else "blocked(缺少 openspec-sync-specs，预览同步指引不可用)",
         ),
         clients={

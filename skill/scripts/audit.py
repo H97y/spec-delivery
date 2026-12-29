@@ -497,16 +497,23 @@ def verify_protected_refresh(s, current_protected, current_index):
 def hook(install):
     path = Path(git("rev-parse", "--git-path", "hooks/pre-commit")).absolute()
     need(path.resolve() == path, "拒绝链接钩子")
-    command = shlex.join(
-        [sys.executable, "-I", str(Path(__file__).resolve().with_name("sd.py")), "audit", "--staged"]
+    py_exe = Path(sys.executable).as_posix() if sys.platform == "win32" else sys.executable
+    sd_path = (
+        Path(__file__).resolve().with_name("sd.py").as_posix()
+        if sys.platform == "win32"
+        else str(Path(__file__).resolve().with_name("sd.py"))
     )
+    command = shlex.join([py_exe, "-I", sd_path, "audit", "--staged"])
     if install:
         need(
             path.parent.parent.resolve() == Path(git("rev-parse", "--git-common-dir")).resolve(),
             "自定义钩子目录，请手动衔接",
         )
         path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("x") as f:
+        with path.open("x", encoding="utf-8", newline="\n") as f:
             f.write("#!/bin/sh\nexec " + command + "\n")
-        path.chmod(0o700)
+        try:
+            path.chmod(0o700)
+        except OSError:
+            pass
     return dict(hook=str(path), command=command, installed=install)

@@ -1,5 +1,7 @@
 # spec-delivery
 
+**[中文](README.md)** | [English](README.en.md)
+
 > **集成 OpenSpec、Superpowers 与 grilling 的生产级工作流** —— 以 **Spec 作为唯一权威事实（Single Source of Truth）**，面向多 AI 编程 Agent（**Claude Code**、**Codex**、**Antigravity**），旨在成为稳定、可审计、可跨会话接续的生产级开发工具。
 
 它将 **OpenSpec**（主规格与增量契约）、可选的 **Superpowers**（TDD、调试、审查方法论）和可选的 **grilling**（需求取舍访谈）收口到同一个轻量交付控制器中，让一切设计决策、实现范围与验收标准始终锚定于受控的主规格。正常业务变更只需用户通过独立审批通道完成 **A（批准实施）** 与 **B（验收并授权同步归档）** 两次确认；Git 提交、合并、推送、发布与清理始终另按用户授权执行。
@@ -238,7 +240,8 @@ spec-delivery/
 ├── install.sh                    # POSIX（sh/bash/zsh）全局安装 / 单项目挂载入口
 ├── install.ps1                   # Windows PowerShell 安装 / 单项目挂载入口
 ├── manage.py                     # 预览、部署、项目挂载、检查、grilling 更新、备份与安全回滚
-├── README.md                     # 本说明文档
+├── README.md                     # 中文说明文档（默认）
+├── README.en.md                  # 英文说明文档
 ├── MAINTENANCE.md                # 维护、隔离验收、故障排查与发布回滚手册
 ├── LICENSE                       # MITNC-1.0 许可证
 ├── .gitignore                    # 忽略本地 iterations/ 与运行缓存

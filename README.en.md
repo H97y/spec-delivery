@@ -4,7 +4,11 @@
 
 > **A production-grade workflow integrating OpenSpec, Superpowers, and grilling** — using **Spec as the Single Source of Truth** for multi-agent AI coding (**Claude Code**, **Codex**, **Antigravity**), designed to be reliable, auditable, and resumable across sessions.
 
-It unifies **OpenSpec** (main specs and delta contracts), optional **Superpowers** (TDD, debugging, and review methodology), and optional **grilling** (design-tree requirement clarification) behind a single lightweight delivery controller so that every design decision, scope boundary, and acceptance criterion stays anchored to controlled specs. A normal contract change requires only two human confirmations through an independent approval channel: **A (approve implementation)** and **B (accept candidate and authorize one-shot sync & archive)**. Git commit, merge, push, release, and cleanup always require separate user authorization.
+New changes use **automatic quality checks** by default. The agent works from the main OpenSpec contracts, runs TDD and reviews, and validates the archive preview. A checks the plan and scope. B checks the evidence and frozen preview. Within the requested scope, the agent proceeds after each check and only asks about ambiguity, material risk or a necessary decision.
+
+- **No approval setup is needed.** Codex, Claude Code and Antigravity share the same controller. The default path needs no Swift launch, OS authentication, typed justification, proprietary question hooks, SSH or background service.
+- **Upgrades.** Finish active work with its original controller before previewing and syncing the update. Existing instances and records without a mode keep their original independent approvals. Each new instance defaults to `auto`, including projects with prior strict changes. Choose `SD new ID --approval-mode strict` at creation for human approvals. The mode is fixed for that instance.
+- **Diagnosis.** `SD next ID` reports the owner, `approvalMode`, stage and next action. Automatic checks record `passed` without creating human approval credentials. Fix missing or failed evidence and rerun the checks. Chat messages cannot override a failure.
 
 > [!NOTE]
 > **Upstream upgrade compatibility**: This tool neither forks nor bundles upstream source code; it integrates through version checks and live capability probing.
@@ -17,9 +21,9 @@ It unifies **OpenSpec** (main specs and delta contracts), optional **Superpowers
 
 | Pain point | How spec-delivery handles it |
 | --- | --- |
-| Models treat "keep going" as pre-authorization for later versions or pass self-computed digests | Removes self-approval flags such as `--approved` / `--accepted`; every approval can only be written after user authentication in an independent approval queue |
+| Tests skipped or chat treated as authorization | Automatic checks revalidate snapshots, evidence and coverage. Strict mode requires an authenticated decision in the independent queue |
 | Progress and approvals are lost across sessions, context compaction, or client switches | Persists state, events, snapshots, evidence, and approval references under `~/.local/state/spec-delivery/`; new sessions resume and check ownership via `SD next` |
-| Main specs are edited first and change files are backfilled into `archive/` later | Records baseline and protected-path snapshots on creation; merges semantically in an ignored isolated preview copy and freezes bytes before B; applies approved bytes deterministically after B and verifies with `SD audit` |
+| Main specs are edited first and change files are backfilled into `archive/` later | Records baseline and protected-path snapshots on creation; merges semantically in an ignored isolated preview copy and freezes bytes before B; applies frozen bytes deterministically after B and verifies with `SD audit` |
 | Upstream tool orchestration conflicts or minor plugin updates disrupt in-flight changes | `SD read` loads method bodies on demand with stage constraints; plugin hashes are audit-only and compatible updates pass via `SD doctor` probing |
 
 ## Key Features
@@ -27,9 +31,9 @@ It unifies **OpenSpec** (main specs and delta contracts), optional **Superpowers
 - **Single state-guided entry (`SD next [ID]`)**: Read-only and bounded compact output (instance, stage, ownership, evidence integrity counts, `nextCheck`, and the next executable command), with `--details --offset --limit` pagination for large backlogs. Discovers unfinished `ARCHIVING` transactions without arguments (with `archivingOwners`), quotes `queue` safely for the shell alongside structured `queueArgv`, and never leaks unregistered templates during `DRAFT`.
 - **Controlled on-demand method loading & capability matrix (`SD read` / `SD doctor`)**: `SD read --change` shares real-time stage computation with `SD next` (explicitly flagging unverified state on drift). Bodies over 16,000 characters show a size advisory, heading outline, and on-demand flags (`--section` / `--offset` / `--limit` / `--full`) instead of flooding context. `SD doctor` reports a five-stage `capabilities` matrix (`planning`, `implement`, `sync`, `approval`, `archive`).
 - **Independent approval queue (`skill/scripts/Approval.swift` and desktop backends)**: Opened manually by the user; verifies OS authentication per decision on macOS (`LocalAuthentication`), lists pending requests newest-first, double-checks inspected contents before and after authentication, and supports defer (reopen), reject, revoke (for unarchived decisions), and takeover requests.
-- **Commit-free diff review**: Generates per-task and full-change diff packages (`SD package`) from task-start and approved-baseline snapshots without forcing intermediate commits or deleting `.superpowers/sdd/` evidence.
-- **Snapshot-bound test and review evidence**: Declares acceptance checks via `- Verify:` JSON lines in `tasks.md`; `SD test` captures logs, exit codes, and JUnit XML / Jest JSON details. Multi-batch output is parsed per independent batch (zero-test, all-skipped, and failed batches block; multiple passing batches require manual review). At `final`, a broader command only satisfies a narrower rule when reported `classes` or `files` prove coverage. Historical typos or exploratory failures do not permanently poison acceptance.
-- **Preflight and deterministic archive**: `SD preview` merges main specs in a Git-ignored isolated copy inside the workspace; `SD request B` validates and freezes the bytes; `SD archive` acquires an exclusive worktree lock, runs full-repo strict validation preflight and a second pre-write check, applies only approved bytes, and supports crash recovery. Truly untouched (zero-write) `ARCHIVING` transactions can exit safely via `SD revise`; once any write or move has occurred, resetting is forbidden.
+- **Commit-free diff review**: Generates per-task and full-change diff packages (`SD package`) from task-start and baseline snapshots without forcing intermediate commits or deleting `.superpowers/sdd/` evidence.
+- **Tests and review.** Register each implementation and test file with `--target` and declare checks with `- Verify:`. Reproduce a failing test for each task, implement the change, rerun the same command, then complete the other checks. In auto mode the review file starts with `Result: PASS` or `Result: BLOCKED` followed by substantive findings. Use `--mode sdd` when policy or risk requires independent review. The controller binds records to snapshots. The operator must verify reviewer independence and judgment.
+- **Preflight and deterministic archive**: `SD preview` merges main specs in a Git-ignored isolated copy inside the workspace; `SD request B` validates and freezes the bytes; `SD archive` acquires an exclusive worktree lock, runs full-repo strict validation preflight and a second pre-write check, applies only frozen bytes, and supports crash recovery. Truly untouched (zero-write) `ARCHIVING` transactions can exit safely via `SD revise`; once any write or move has occurred, resetting is forbidden.
 - **Protected-path audit and Git hook**: `SD audit` inspects Git diffs under `openspec/specs/` and `openspec/changes/` and verifies receipt-expected main specs (no false positives on ordinary code or doc commits). Supports `--change`, `--since`, and `--staged` (index-level check for touched archive receipts), with a non-overwriting `SD hook --install` for `pre-commit`.
 - **Multi-client management and strict installers**: `manage.py`, POSIX `install.sh`, and Windows `install.ps1` maintain the shared skill entry `~/.agents/skills/spec-delivery/` and managed route blocks for Claude Code, Codex, and Antigravity, with opt-in client selection, zero-write dry runs, isolated `--update-grilling`, parent-validated atomic project linking with rollback, and safe rollback of global syncs.
 
@@ -38,19 +42,14 @@ It unifies **OpenSpec** (main specs and delta contracts), optional **Superpowers
 ```mermaid
 flowchart LR
     NEW["Unregistered"] -->|SD new| DRAFT["DRAFT<br/>SD plan"]
-    DRAFT -->|SD request A| WAIT_A["AWAITING_A<br/>Approval queue"]
-    WAIT_A -->|Approve A| IMPL["IMPLEMENTING<br/>test / review / done"]
-    WAIT_A -->|Reject / revoke / rescope| DRAFT
+    DRAFT -->|SD request A| IMPL["IMPLEMENTING<br/>TDD / review / done"]
     IMPL -->|All tasks done| VERIFY["VERIFYING<br/>final evidence & preview"]
-    VERIFY -->|SD request B| WAIT_B["AWAITING_B<br/>Approval queue"]
-    WAIT_B -->|Approve B| ACC["ACCEPTED<br/>SD archive"]
-    WAIT_B -->|Reject / revoke| VERIFY
-    WAIT_B -->|rescope| DRAFT
+    VERIFY -->|SD request B| ACC["READY_TO_ARCHIVE"]
     ACC -->|SD archive| ARCH["ARCHIVING<br/>Apply & recover"]
     ARCH -->|Verified| DONE["ARCHIVED<br/>SD audit"]
 ```
 
-- **Only two human approvals on the happy path**: Gate A approves the implementation plan; Gate B accepts the frozen candidate and authorizes a one-shot spec sync and archive from the preview.
+- **Failed checks.** Use `SD revise ID A` for scope, plan or rule changes and `SD revise ID B` for candidate or preview changes. Strict mode retains `AWAITING_A`, `AWAITING_B` and `ACCEPTED`.
 - **Authorization boundary**: Dedicated branches never implicitly grant `git commit`, `merge`, `push`, deploy, or cleanup permissions.
 - **Lightweight exceptions**: Read-only Q&A, pure docs, pure styling, test-only changes, and low-risk behavior-preserving local edits do not enter the delivery workflow and are verified directly under project rules.
 
@@ -64,23 +63,23 @@ This repository **does not bundle or fork** upstream tools; they are read direct
 | --- | --- | --- |
 | **Python** | 3.9+ | Standard library only (no `pip` dependencies); entry scripts auto-probe `python3` → `python` (Windows also checks `py -3`) |
 | **Git** | Modern version | Delivery write operations require a dedicated branch (not `main`, `master`, or detached HEAD); on Windows, pinning `openspec/**` to LF via `.gitattributes` is recommended |
-| **Independent approval UI** | Selected by OS | **macOS**: Swift (AppKit + `LocalAuthentication`); **Linux desktop**: `tkinter` + `pkexec` (polkit); **Windows desktop**: `tkinter` + Windows Hello (PowerShell WinRT). When missing, `SD doctor` reports `blocked(...)` and holds at awaiting approval |
+| **Independent approval UI** | Selected by OS | **macOS**: Swift (AppKit + `LocalAuthentication`); **Linux desktop**: `tkinter` + `pkexec` (polkit); **Windows desktop**: `tkinter` + Windows Hello (PowerShell WinRT). Required only for strict approvals and forced takeover |
 
 ### Cross-Platform Compatibility
 
-All platform differences live inside the installers and `skill/scripts/platform_compat.py` with **zero increase to permanent model context (`SKILL.md` and global routing `RULE` remain untouched)**.
+All clients share the automatic checks. The authentication backends below apply only to strict approvals and takeover of an unavailable owner. Global routing is unchanged.
 
 | Platform | Installer | Locking / Links / Permissions | Approval Backend | Current Verification Status |
 | --- | --- | --- | --- | --- |
-| **macOS** | `install.sh` (`sh`/`bash`/`zsh`) | `fcntl.flock` / symlinks / `uid + 0700` | `Approval.swift` (AppKit + `LocalAuthentication`) | 35/35 automated tests, `swiftc -typecheck`, and `--check` passed; interactive OS auth dialog still requires manual desktop verification |
+| **macOS** | `install.sh` (`sh`/`bash`/`zsh`) | `fcntl.flock` / symlinks / `uid + 0700` | `Approval.swift` (AppKit + `LocalAuthentication`) | Automated regression tests, `swiftc -typecheck`, and `--check` passed; interactive OS auth dialog still requires manual desktop verification |
 | **Linux** | `install.sh` (`sh`/`bash`/`zsh`) | `fcntl.flock` / symlinks / `uid + 0700` | `approval_linux.py` (`tkinter` + `pkexec` polkit, GUI session required) | Backend probing and shared approval-core unit tests passed; real `polkit` dialog pending Linux desktop verification |
 | **Windows (WSL2, recommended)** | `install.sh` | Same as Linux (full POSIX) | Same as Linux (holds pending without GUI) | Recommended for full POSIX parity |
 | **Windows (native)** | `install.ps1` (PowerShell 5.1+ / 7+) | `msvcrt.locking` / NTFS junction fallback without symlink privilege / best-effort `icacls` | `approval_windows.py` (`tkinter` + Windows Hello / `UserConsentVerifier`) | Backend probing and shared approval-core unit tests passed; `pwsh` syntax parsing and real Windows auth/locking pending native verification |
 
 - **Python interpreter probing**: `install.sh`, `prepare_acceptance.sh`, and `Approval.swift` automatically fall back from `python3` to `python` (verifying `>= 3.9`); `install.ps1` checks `py -3` → `python3` → `python`. If your machine only provides `python` (3.9+), substitute `python` for `python3` in manual commands.
 - **Line endings (Windows)**: Add `openspec/** text eol=lf` to `.gitattributes` to avoid byte-digest mismatches caused by `core.autocrlf`.
-- **Windows runtime behavior**: File and subprocess I/O explicitly use UTF-8 with `PYTHONUTF8=1`; non-empty `HOME` is respected over `USERPROFILE`; npm `.cmd`/`.bat` shims (e.g. `openspec.cmd`) are resolved via `shutil.which`; Claude's global link supports NTFS junction fallback and rollback when symlink privilege is unavailable; `SD doctor` probes live Windows Hello (`UserConsentVerifier`) availability; tests using `--timezone` emit `timezoneWarning` and require manual review because Windows child processes may ignore POSIX `TZ`.
-- **Degradation policy**: Without a GUI session or OS authentication backend, `SD doctor` reports `blocked(...)` and pauses at the awaiting-approval stage. It never downgrades to a terminal `y/n` prompt or unauthenticated loopback HTTP. When optional `openspec-sync-specs` is absent, `SD preview` directs merging inside the isolated copy using the returned `specs`/`archive` instructions instead.
+- **Windows runtime behavior**: File and subprocess I/O explicitly use UTF-8 with `PYTHONUTF8=1`; non-empty `HOME` is respected over `USERPROFILE`; npm `.cmd`/`.bat` shims (e.g. `openspec.cmd`) are resolved via `shutil.which`; Claude's global link supports NTFS junction fallback and rollback when symlink privilege is unavailable; `SD doctor` probes live Windows Hello (`UserConsentVerifier`) availability; tests using `--timezone` emit `timezoneWarning` because Windows child processes may ignore POSIX `TZ`. In auto mode verify the timezone explicitly inside the test framework.
+- **Unavailable dependencies.** A missing authentication backend blocks only operations that need it. Without the optional sync skill, follow the instructions returned by `SD preview` inside the isolated copy.
 
 ### 2. Upstream Skill & Tool Dependencies
 
@@ -198,26 +197,25 @@ SD new my-change --target src/label.mjs --target src/label.test.mjs
 # 1. Fetch OpenSpec templates/rules step-by-step and write proposal / design / specs / tasks
 SD plan my-change
 
-# 2. Request Gate A (supports incremental scope/mode updates via revise A)
+# 2. Validate the plan and scope
 SD request my-change A
-# User opens the independent approval queue and authenticates:
-swift "$HOME/.agents/skills/spec-delivery/scripts/Approval.swift"
-# Single-project link:
-# swift ".agents/skills/spec-delivery/scripts/Approval.swift"
+SD next my-change
 
 # 3. Implement each task (example: Task 1.1)
 SD test my-change 1.1 --red -- node --test src/label.test.mjs
+# Verify the expected assertion failed, implement the change, then rerun it.
+# The reviewer writes a verdict and findings in the review file.
 SD test my-change 1.1 -- node --test src/label.test.mjs
 SD package my-change                                          # optional: inspect diff package first
 SD review my-change 1.1 --kind self --file .superpowers/sdd/review-1.1.md
 SD done my-change 1.1
 
 # 4. Final verification & isolated merge preview (re-run original command, or prove file coverage via JUnit/Jest report)
-SD test my-change final --report target/junit.xml -- node --test --test-reporter=junit --test-reporter-destination=target/junit.xml
+SD test my-change final -- node --test src/label.test.mjs
 SD review my-change final --kind self --file .superpowers/sdd/review-final.md
 SD preview my-change                                          # edit merged main specs only inside the returned copy directory
 SD request my-change B
-# User reviews and authorizes archive in the independent approval queue
+SD next my-change  # Verify READY_TO_ARCHIVE
 
 # 5. Deterministic archive & audit
 SD archive my-change
@@ -227,7 +225,8 @@ SD hook --install                                             # optional: instal
 
 ### Key Conventions
 
-- **Session & ownership**: Ownership binds `source + client + session ID`. Write operations prefer `CODEX_THREAD_ID`, `ANTIGRAVITY_CONVERSATION_ID`, or `CLAUDE_SESSION_ID` (conflicting multiple client vars error explicitly). In a plain terminal, run `export SD_SESSION="$(uuidgen)"` and reuse it within that terminal (never copy fixed IDs across terminals; `SD_CLIENT` may also be set). Normal handoff uses `SD release ID` → `SD claim ID`; crashed sessions use `SD claim ID --request-takeover` via the approval queue.
+- **Report troubleshooting.** Prefer `node --test --test-reporter=spec` or TAP. Nonzero exits, empty or fully skipped runs, cancellations, inconsistent counts and unknown output cannot pass. Passing batches are checked separately. For unsupported output, generate fresh JUnit XML or Jest JSON and use `--report` as declared in `- Verify:`. A broader final command needs class or file coverage proof.
+- **Session & ownership**: Ownership binds `source + client + session ID`. Write operations prefer `CODEX_THREAD_ID`, `ANTIGRAVITY_CONVERSATION_ID`, or `CLAUDE_CODE_SESSION_ID` (also accepts `CLAUDE_SESSION_ID`) (conflicting multiple client vars error explicitly). In a plain terminal, run `export SD_SESSION="$(uuidgen)"` and reuse it within that terminal (never copy fixed IDs across terminals; `SD_CLIENT` may also be set). Normal handoff uses `SD release ID` → `SD claim ID`; crashed sessions use `SD claim ID --request-takeover` via the approval queue.
 - **`- Verify:` declarations in `tasks.md`**: Each task checkbox needs at least one non-static `- Verify:` JSON declaration, e.g.:
   ```markdown
   - Verify: {"command":["mvn","test"],"timezone":"UTC","reports":["target/surefire-reports/TEST-*.xml"],"classes":["example.LabelTest"]}
@@ -259,7 +258,7 @@ spec-delivery/
 │       ├── sd.py                 # Main controller CLI
 │       ├── state.py              # Project/instance state, file locks & workspace snapshots
 │       ├── platform_compat.py    # Cross-platform shim (locks, permissions, atomic writes, junctions, backends)
-│       ├── approval.py           # Read-only decision lookup & request submission
+│       ├── approval.py           # Quality snapshots and strict approvals
 │       ├── approval_core.py      # Shared desktop approval queue core (no CLI approve flags)
 │       ├── approval_linux.py     # Linux desktop approval queue (tkinter + polkit/pkexec)
 │       ├── approval_windows.py   # Windows desktop approval queue (tkinter + Windows Hello)
@@ -271,6 +270,7 @@ spec-delivery/
 │       └── audit.py              # Protected-path Git audit & pre-commit hook
 └── tests/
     ├── test_delivery.py          # Isolated temp-HOME automated test suite (not deployed)
+    ├── test_quality.py           # Automatic checks and compatibility tests
     └── prepare_acceptance.sh     # Real macOS approval-queue acceptance fixture script
 ```
 
@@ -286,6 +286,7 @@ spec-delivery/
 
 ```bash
 python3 -B tests/test_delivery.py -v
+python3 -B tests/test_quality.py -v
 swiftc -typecheck skill/scripts/Approval.swift
 sh -n install.sh && bash -n install.sh && zsh -n install.sh
 ```

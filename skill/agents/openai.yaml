@@ -1,4 +1,4 @@
 interface:
   display_name: "OpenSpec 交付"
-  short_description: "以主规格为准编排变更，通过 SD next 跨会话接续，衔接独立审批队列、证据核验与受控归档审计"
-  default_prompt: "请用 $spec-delivery 先运行 SD next 核对项目分支与在途变更，按 A/B 独立审批队列推进规划、验证或归档。"
+  short_description: "以主规格为准编排变更，通过 SD next 跨会话接续，核验质量快照与归档收据"
+  default_prompt: "请用 $spec-delivery 先运行 SD next 核对项目分支与在途变更，按实例模式执行规划、验证、审查或归档。"

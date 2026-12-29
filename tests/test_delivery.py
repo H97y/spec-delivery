@@ -39,6 +39,8 @@ def put(path, text):
 
 
 class Delivery(unittest.TestCase):
+    strict_by_default = True
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -68,6 +70,7 @@ class Delivery(unittest.TestCase):
             "PYTHONPATH",
             "CODEX_THREAD_ID",
             "CLAUDE_SESSION_ID",
+            "CLAUDE_CODE_SESSION_ID",
             "CLAUDECODE",
             "ANTIGRAVITY_CONVERSATION_ID",
             "ANTIGRAVITY_AGENT",
@@ -95,6 +98,9 @@ class Delivery(unittest.TestCase):
         return self.execute("git", *args).strip()
 
     def call(self, action, *args, ok=True):
+        # 原回归覆盖独立认证协议，新默认路径由 test_quality.py 验证。
+        if action == "new" and self.strict_by_default and "--approval-mode" not in args:
+            args = (*args, "--approval-mode", "strict")
         data = self.execute(sys.executable, "-I", self.sd, action, NAME, *args, ok=ok)
         return json.loads(data) if ok else data
 
@@ -898,7 +904,7 @@ class Delivery(unittest.TestCase):
             self.assertEqual(out.returncode, 0, (action, out.stdout, out.stderr))
             return json.loads(out.stdout)
 
-        call_wt("new", "--target", "page.txt")
+        call_wt("new", "--approval-mode", "strict", "--target", "page.txt")
         wt_files = dict(ARTIFACTS)
         while wt_files:
             info = call_wt("plan")
@@ -943,7 +949,7 @@ class Delivery(unittest.TestCase):
         self.execute(sys.executable, "-I", self.sd, "audit", ok=False)
 
     def _plan_change(self, change_id, artifacts, *new_args):
-        data = self.execute(sys.executable, "-I", self.sd, "new", change_id, *new_args)
+        data = self.execute(sys.executable, "-I", self.sd, "new", change_id, "--approval-mode", "strict", *new_args)
         json.loads(data)
         remaining = dict(artifacts)
         change_dir = self.repo / "openspec/changes" / change_id
@@ -1625,7 +1631,7 @@ print(json.dumps(sd.main(), ensure_ascii=False))
             self.assertEqual(p.returncode == 0, ok, (action, args, p.stdout, p.stderr))
             return json.loads(p.stdout) if ok else p.stderr
 
-        alt_sd("new", NAME, "--target", "page.txt")
+        alt_sd("new", NAME, "--approval-mode", "strict", "--target", "page.txt")
         rem = dict(ARTIFACTS)
         while rem:
             info = alt_sd("plan", NAME)

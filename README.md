@@ -4,11 +4,15 @@
 
 > **集成 OpenSpec、Superpowers 与 grilling 的生产级工作流** —— 以 **Spec 作为唯一权威事实（Single Source of Truth）**，面向多 AI 编程 Agent（**Claude Code**、**Codex**、**Antigravity**），旨在成为稳定、可审计、可跨会话接续的生产级开发工具。
 
-它将 **OpenSpec**（主规格与增量契约）、可选的 **Superpowers**（TDD、调试、审查方法论）和可选的 **grilling**（需求取舍访谈）收口到同一个轻量交付控制器中，让一切设计决策、实现范围与验收标准始终锚定于受控的主规格。正常业务变更只需用户通过独立审批通道完成 **A（批准实施）** 与 **B（验收并授权同步归档）** 两次确认；Git 提交、合并、推送、发布与清理始终另按用户授权执行。
+新交付默认使用**自动质量门禁**。Agent 按 OpenSpec 主规格推进规划、TDD、审查、验证和归档。A 检查计划与范围，B 检查证据与冻结预览。检查通过就继续处理用户要求的阶段，只有业务歧义、重要风险或确需用户决定时才在会话里提问。
+
+- **无需配置审批入口**。Codex、Claude Code 和 Antigravity 复用同一控制器。默认流程无需 Swift、系统认证、手填依据、专有提问钩子、SSH 或额外服务。
+- **升级**。旧实例及缺少模式字段的历史记录保留原独立审批规则。先用原版本完成在途交付，再预览并同步安装。新实例默认 `auto`，即使同项目有严格审批历史。需要人工审批时显式执行 `SD new ID --approval-mode strict`，创建后不可切换。
+- **排障**。`SD next ID` 返回持有人、`approvalMode`、阶段和下一步。自动检查记录 `passed`，不生成用户批准凭据。失败或证据不足时按提示修复并重验，不接受会话文字放行。
 
 > [!NOTE]
 > **上游升级兼容性**：本工具不 fork 也不捆绑上游源码，而是通过版本校验与真实能力探测对接。
-> - **小版本 / 正文更新**：同主版本内（OpenSpec `2.x` ≥ `2.4.2`、Superpowers `7.x` ≥ `7.1.0`）及 grilling 正文更新经 `SD doctor` 探测通过后自动放行，不打断在途变更（若规划指令变化，申请 A 前会提示 `revise A` 核对）。
+> - **小版本 / 正文更新**：同主版本内（OpenSpec `2.x` ≥ `2.4.2`、Superpowers `7.x` ≥ `7.1.0`）及 grilling 正文更新经 `SD doctor` 探测通过后自动放行，不打断在途变更（若规划指令变化，检查 A 前会提示 `revise A` 核对）。
 > - **跨主版本 / 破坏性变更**：OpenSpec 跨主版本或 CLI JSON 协议变化会安全暂停并提示适配；可选的 Superpowers / grilling 不兼容仅降级告警，不阻塞核心交付。升级上游后建议运行 `SD doctor` 复查（若上游新增技能名，重跑 `--sync` 同步防冲突规则）。
 
 > 详细运维、隔离验收与回滚手册见 [MAINTENANCE.md](MAINTENANCE.md)。
@@ -17,7 +21,7 @@
 
 | 痛点 | spec-delivery 的做法 |
 | --- | --- |
-| 模型把“连续执行”误解为后续版本的预授权，或自行传入摘要放行 | 移除 `--approved` / `--accepted` 等自批参数；所有批准只能由用户在独立审批队列中完成系统身份认证后写入 |
+| 跳过测试或用一句同意放行 | 自动检查重新核验快照、证据和覆盖。严格审批只能由用户在独立队列认证 |
 | 跨会话、上下文压缩或切换客户端后丢失进度与批准 | 将状态、事件、快照、证据与审批引用持久化到 `~/.local/state/spec-delivery/`，新会话用 `SD next` 一键恢复并核对执行权 |
 | 先改主规格、再在归档目录补写变更文件 | 创建时登记基线与受保护路径快照；B 前在隔离副本完成语义合并预览并冻结字节；B 后确定性落盘并用 `SD audit` 反查 Git 差异 |
 | 上游工具编排冲突、或插件小版本升级打断在途变更 | `SD read` 按需加载方法正文并注入阶段约束；插件目录哈希仅记审计，通过 `SD doctor` 能力探测自动放行兼容更新 |
@@ -27,9 +31,9 @@
 - **单一状态引导入口（`SD next [ID]`）**：只读返回有界紧凑状态（实例、阶段、执行权归属、证据完整性统计、`nextCheck` 与可执行下一步命令），大量缺口用 `--details --offset --limit` 分页；支持无参数发现未完成 `ARCHIVING` 事务（附 `archivingOwners`），`queue` 经过 shell 安全引用并提供 `queueArgv`；`DRAFT` 阶段不提前吐出未登记模板。
 - **按需受控方法读取与能力矩阵（`SD read` / `SD doctor`）**：`SD read --change` 与 `SD next` 共用实时阶段计算（漂移时明示未核实）；正文超过 16,000 字符时仅返回大小提醒、标题目录与按需参数（`--section` / `--offset` / `--limit` / `--full`）。`SD doctor` 输出 `planning`、`implement`、`sync`、`approval`、`archive` 五阶段 `capabilities` 矩阵。
 - **独立审批队列（`skill/scripts/Approval.swift`）**：macOS 上由用户主动打开，使用 `LocalAuthentication` 逐次认证，待审项按时间倒序置顶；确认前后二次核对实际内容与工作区，支持稍后处理（重开）、拒绝、撤回未归档决定与崩溃接管。
-- **无新增提交即可差异审查**：基于任务开始与批准基线的快照生成单任务和全变更差异包（`SD package`），无需为了审查工具强行创建中间 commit，也不删除 `.superpowers/sdd/` 证据。
-- **快照绑定的测试与审查证据**：通过 `tasks.md` 中的 `- Verify:` 声明验收条件，显式执行 `SD test` 采集日志、退出码与 JUnit XML / Jest JSON 报告明细（按独立批次解析多段输出，阻断零用例/全跳过/失败，多通过批次标人工复核；`final` 仅在报告类或文件可证明覆盖时才允许宽命令替代窄命令；历史拼错或临时探索失败命令不会永久阻塞验收）。
-- **预检与确定性归档**：`SD preview` 在工作区内被 Git 忽略的隔离副本中完成主规格合并，`SD request B` 校验并冻结字节；`SD archive` 在工作树排他锁下先做归档后全仓严格预检与写前二次核验，只应用已批准字节并支持中断恢复；零落盘事务经严格核验后可由 `SD revise` 安全退出，已落盘事务禁止重置。
+- **无新增提交即可差异审查**：基于任务开始与登记基线的快照生成单任务和全变更差异包（`SD package`），无需为了审查工具强行创建中间 commit，也不删除 `.superpowers/sdd/` 证据。
+- **测试与审查**。逐项登记实现和测试文件为 `--target`，任务声明 `- Verify:`。每项先用声明的命令复现 RED，再修改、重跑同一命令并完成其余必验项。自动模式的审查文件以 `Result: PASS` 或 `Result: BLOCKED` 开头，下一行起写实质依据。按规范或风险需要独立审查时用 `--mode sdd`。控制器核对记录与快照，审查者独立性和判断质量由执行方确认。
+- **预检与确定性归档**：`SD preview` 在工作区内被 Git 忽略的隔离副本中完成主规格合并，`SD request B` 校验并冻结字节；`SD archive` 在工作树排他锁下先做归档后全仓严格预检与写前二次核验，只应用冻结的字节并支持中断恢复；零落盘事务经严格核验后可由 `SD revise` 安全退出，已落盘事务禁止重置。
 - **受保护路径审计与钩子**：`SD audit` 从 Git 差异反查 `openspec/specs/` 与 `openspec/changes/` 并按收据核对主规格完整性（不误报普通业务或文档提交），支持 `--change`、`--since` 和 `--staged`（按索引核对本次归档涉及文件），可通过 `SD hook --install` 安装非覆盖式 `pre-commit` 钩子。
 - **多客户端统一托管与严格安装器**：`manage.py` 与 POSIX 兼容的 `install.sh` 维护共享技能入口 `~/.agents/skills/spec-delivery/` 及 Claude Code、Codex、Antigravity 的路由标记段，支持按需选择、预览零写入、独立 `--update-grilling`、带父目录边界校验与原子回滚的单项目挂载、严格参数校验及安全回滚。
 
@@ -38,19 +42,14 @@
 ```mermaid
 flowchart LR
     NEW["未登记"] -->|SD new| DRAFT["DRAFT<br/>SD plan"]
-    DRAFT -->|SD request A| WAIT_A["AWAITING_A<br/>独立审批队列"]
-    WAIT_A -->|批准 A| IMPL["IMPLEMENTING<br/>test / review / done"]
-    WAIT_A -->|拒绝 / 撤回 / rescope| DRAFT
+    DRAFT -->|SD request A| IMPL["IMPLEMENTING<br/>TDD / review / done"]
     IMPL -->|全部任务 done| VERIFY["VERIFYING<br/>final 证据与 preview"]
-    VERIFY -->|SD request B| WAIT_B["AWAITING_B<br/>独立审批队列"]
-    WAIT_B -->|批准 B| ACC["ACCEPTED<br/>SD archive"]
-    WAIT_B -->|拒绝 / 撤回| VERIFY
-    WAIT_B -->|rescope| DRAFT
+    VERIFY -->|SD request B| ACC["READY_TO_ARCHIVE"]
     ACC -->|SD archive| ARCH["ARCHIVING<br/>事务落盘与恢复"]
     ARCH -->|校验完成| DONE["ARCHIVED<br/>SD audit"]
 ```
 
-- **正常路径仅两次人工审批**：Gate A 批准方案实施；Gate B 验收冻结候选并授权按预览同步主规格与归档一次。
+- **检查失败**。范围、规划或规则变化用 `SD revise ID A`。候选或预览变化用 `SD revise ID B`。严格模式另有 `AWAITING_A`、`AWAITING_B` 和 `ACCEPTED`。
 - **授权边界**：专用分支不自动授予 `git commit`、`merge`、`push`、部署或清理权限。
 - **轻量例外**：只读问答、纯文档、纯样式、仅补测和不改变行为的低风险局部修改不启动交付流程，按项目规则直接验证。
 
@@ -64,23 +63,23 @@ flowchart LR
 | --- | --- | --- |
 | **Python** | 3.9+ | 仅使用标准库，无额外 `pip` 依赖；入口脚本自动探测 `python3` → `python`（Windows 另支持 `py -3`） |
 | **Git** | 常用现代版本 | 交付写操作须在专用分支（非 `main` / `master` / detached HEAD）上进行；Windows 建议通过 `.gitattributes` 将 `openspec/**` 固定为 LF |
-| **独立审批端** | 按平台自动选择 | **macOS**：Swift（AppKit + `LocalAuthentication`）；**Linux 桌面**：`tkinter` + `pkexec`（polkit）；**Windows 桌面**：`tkinter` + Windows Hello（PowerShell WinRT）。缺图形会话或认证后端时 `SD doctor` 标 `blocked(...)` 并停在待审阶段 |
+| **独立审批端** | 按平台自动选择 | **macOS**：Swift（AppKit + `LocalAuthentication`）；**Linux 桌面**：`tkinter` + `pkexec`（polkit）；**Windows 桌面**：`tkinter` + Windows Hello（PowerShell WinRT）。仅严格审批及失联接管依赖认证端 |
 
 ### 多平台兼容说明
 
-跨平台差异全部收口在安装器与 `skill/scripts/platform_compat.py` 内部，**不增加模型常驻上下文（`SKILL.md` 与全局路由 `RULE` 保持零膨胀）**。
+自动检查在三端共用同一实现。下表的认证后端仅用于严格审批和失联接管。全局路由保持不变。
 
 | 平台 | 安装入口 | 文件锁 / 目录链接 / 权限 | 独立审批端 | 当前验证状态 |
 | --- | --- | --- | --- | --- |
-| **macOS** | `install.sh`（`sh`/`bash`/`zsh`） | `fcntl.flock` / 符号链接 / `uid + 0700` | `Approval.swift`（AppKit + `LocalAuthentication`） | 自动回归 35/35、`swiftc -typecheck`、`--check` 已通过；真实系统认证弹窗待桌面实测 |
+| **macOS** | `install.sh`（`sh`/`bash`/`zsh`） | `fcntl.flock` / 符号链接 / `uid + 0700` | `Approval.swift`（AppKit + `LocalAuthentication`） | 自动回归、`swiftc -typecheck`、`--check` 已通过；真实系统认证弹窗待桌面实测 |
 | **Linux** | `install.sh`（`sh`/`bash`/`zsh`） | `fcntl.flock` / 符号链接 / `uid + 0700` | `approval_linux.py`（`tkinter` + `pkexec` polkit，需图形会话） | 后端探测与共享审批核心单测通过；真机 `polkit` 弹窗待实测 |
 | **Windows（WSL2，推荐）** | `install.sh` | 同 Linux（完整 POSIX 环境） | 同 Linux（无图形会话时停在待审阶段） | 建议优先使用 WSL2 获得完整 POSIX 体验 |
 | **Windows（原生）** | `install.ps1`（PowerShell 5.1+ / 7+） | `msvcrt.locking` / 无权限时回退 NTFS 目录联接 / 尽力收紧 `icacls` | `approval_windows.py`（`tkinter` + Windows Hello / `UserConsentVerifier`） | 后端探测与共享审批核心单测通过；`pwsh` 语法解析与真机认证/文件锁待实测 |
 
 - **Python 解释器探测**：`install.sh`、`prepare_acceptance.sh` 与 `Approval.swift` 按 `python3` → `python` 自动回退并校验版本 `>= 3.9`；`install.ps1` 按 `py -3` → `python3` → `python` 探测。若本机只有 `python`（3.9+），手工执行本文档命令时将 `python3` 替换为 `python` 即可。
 - **换行符提示（Windows）**：建议在目标项目 `.gitattributes` 中添加 `openspec/** text eol=lf`，避免 `core.autocrlf` 导致字节摘要校验差异。
-- **Windows 运行时兼容**：统一显式使用 UTF-8 读写并注入 `PYTHONUTF8=1`；优先尊重非空 `HOME` 环境变量；通过 `shutil.which` 自动解析 npm `.cmd` / `.bat` shim（如 `openspec.cmd`）；Claude 全局入口在无软链权限时支持目录联接回退与回滚；`SD doctor` 实际探测 Windows Hello（`UserConsentVerifier`）可用性；带 `--timezone` 的测试在 Windows 下会附带 `timezoneWarning` 并标记人工复核。
-- **降级原则**：无图形会话或缺少系统认证后端时，`SD doctor` 明确标 `blocked(...)` 并停在待审阶段，绝不降级为终端 `y/n` 确认或无认证回环 HTTP；未安装可选 `openspec-sync-specs` 时，`SD preview` 会改为指引按返回的 `specs`/`archive` 规则在副本合并。
+- **Windows 运行时兼容**：统一显式使用 UTF-8 读写并注入 `PYTHONUTF8=1`；优先尊重非空 `HOME` 环境变量；通过 `shutil.which` 自动解析 npm `.cmd` / `.bat` shim（如 `openspec.cmd`）；Claude 全局入口在无软链权限时支持目录联接回退与回滚；`SD doctor` 实际探测 Windows Hello（`UserConsentVerifier`）可用性；带 `--timezone` 的测试在 Windows 下会附带 `timezoneWarning` ，自动模式请改用测试框架内可验证的时区断言，严格模式保留人工复核。
+- **降级原则**。独立审批不可用时仅暂停依赖认证的操作。未安装可选同步方法时按 `SD preview` 返回的指令在隔离副本合并。
 
 ### 2. 上游技能与工具依赖
 
@@ -142,7 +141,7 @@ python3 -I -B "$HOME/.agents/skills/spec-delivery/scripts/sd.py" doctor
 | 全局路由（`CLAUDE.md` / `AGENTS.md`） | 自动维护标记段 | 不修改 |
 | 抑制原生 `openspec*` / `superpowers:*` 自动发现 | 自动维护（Claude / Codex） | 不修改（建议显式调用 `/spec-delivery` 或 `$spec-delivery`） |
 | 私有 `grilling` 补拉与管理器 `--rollback` | 支持 | 不包含（仍可复用已安装的外部技能） |
-| 审批状态与证据目录 | 统一位于 `~/.local/state/spec-delivery/` | 统一位于 `~/.local/state/spec-delivery/`（不污染项目仓库） |
+| 状态与证据目录 | 统一位于 `~/.local/state/spec-delivery/` | 统一位于 `~/.local/state/spec-delivery/`（不污染项目仓库） |
 
 ### 常用管理参数
 
@@ -196,26 +195,24 @@ SD new my-change --target src/label.mjs --target src/label.test.mjs
 # 1. 按依赖顺序逐项获取 OpenSpec 模板与规则并编写产物（proposal / design / specs / tasks）
 SD plan my-change
 
-# 2. 申请 Gate A（支持修订后增量补齐 --target / --input / --also / --exclude / --mode）
+# 2. 自动核验计划与范围
 SD request my-change A
-# 用户在 macOS 终端自行打开审批队列完成认证：
-swift "$HOME/.agents/skills/spec-delivery/scripts/Approval.swift"
-# 单项目挂载时改为：
-# swift ".agents/skills/spec-delivery/scripts/Approval.swift"
+SD next my-change
 
 # 3. 实施每个任务（示例：Task 1.1）
 SD test my-change 1.1 --red -- node --test src/label.test.mjs
+# 确认预期断言失败后实施，再跑 GREEN。审查文件由审查者写明结论和依据。
 SD test my-change 1.1 -- node --test src/label.test.mjs
 SD package my-change                                          # 可选：先查看任务差异包
 SD review my-change 1.1 --kind self --file .superpowers/sdd/review-1.1.md
 SD done my-change 1.1
 
 # 4. 最终验证与 B 前隔离合并预览（重跑原命令，或通过 JUnit/Jest 报告证明覆盖目标文件）
-SD test my-change final --report target/junit.xml -- node --test --test-reporter=junit --test-reporter-destination=target/junit.xml
+SD test my-change final -- node --test src/label.test.mjs
 SD review my-change final --kind self --file .superpowers/sdd/review-final.md
 SD preview my-change                                          # 仅在返回的 copy 目录编辑合并后的主规格
 SD request my-change B
-# 用户在独立审批队列验收并授权归档
+SD next my-change  # 确认 READY_TO_ARCHIVE
 
 # 5. 确定性归档与审计
 SD archive my-change
@@ -225,7 +222,8 @@ SD hook --install                                             # 可选：安装�
 
 ### 关键约定
 
-- **会话与执行权**：持有人身份绑定“来源 + 客户端 + 会话 ID”。写操作优先自动识别 `CODEX_THREAD_ID`、`ANTIGRAVITY_CONVERSATION_ID` 或 `CLAUDE_SESSION_ID`（存在多个客户端会话变量时报错提示清理）；无内置变量时用 `export SD_SESSION="$(uuidgen)"` 并在本终端保持（禁止跨终端照抄固定 ID，可配合 `SD_CLIENT`）。正常交接用 `SD release ID` → `SD claim ID`；原会话失联时用 `SD claim ID --request-takeover` 经审批队列确认接管。
+- **报告排障**。优先使用 `node --test --test-reporter=spec` 或 TAP。非零退出、零用例、全跳过、取消、汇总矛盾或未知输出均无法作为通过证据。多段通过结果逐批核对。未知报告改用新生成的 JUnit XML 或 Jest JSON，按 `- Verify:` 传 `--report`。最终宽命令替代窄命令须有测试类或文件覆盖证明。
+- **会话与执行权**：持有人身份绑定“来源 + 客户端 + 会话 ID”。写操作优先自动识别 `CODEX_THREAD_ID`、`ANTIGRAVITY_CONVERSATION_ID` 或 `CLAUDE_CODE_SESSION_ID`（兼容 `CLAUDE_SESSION_ID`）（存在多个客户端会话变量时报错提示清理）；无内置变量时用 `export SD_SESSION="$(uuidgen)"` 并在本终端保持（禁止跨终端照抄固定 ID，可配合 `SD_CLIENT`）。正常交接用 `SD release ID` → `SD claim ID`；原会话失联时用 `SD claim ID --request-takeover` 经审批队列确认接管。
 - **`tasks.md` 验证声明**：每个任务复选框后需至少一条 `- Verify:` JSON 声明，例如：
   ```markdown
   - Verify: {"command":["mvn","test"],"timezone":"UTC","reports":["target/surefire-reports/TEST-*.xml"],"classes":["example.LabelTest"]}
@@ -257,7 +255,7 @@ spec-delivery/
 │       ├── sd.py                 # 主控制器 CLI
 │       ├── state.py              # 项目/实例状态、文件锁与工作区快照
 │       ├── platform_compat.py    # 跨平台兼容薄抽象（锁、权限、原子写、联接、审批后端）
-│       ├── approval.py           # 只读审批查询与请求提交
+│       ├── approval.py           # 质量快照与严格审批查询
 │       ├── approval_core.py      # 独立审批队列共享核心（无命令行批准参数）
 │       ├── approval_linux.py     # Linux 桌面审批队列（tkinter + polkit/pkexec）
 │       ├── approval_windows.py   # Windows 桌面审批队列（tkinter + Windows Hello）
@@ -269,6 +267,7 @@ spec-delivery/
 │       └── audit.py              # 受保护路径 Git 反查审计与 pre-commit 钩子
 └── tests/
     ├── test_delivery.py          # 隔离临时 HOME 自动化测试（不随技能部署）
+    ├── test_quality.py           # 自动质量门禁和兼容性测试
     └── prepare_acceptance.sh     # 真实 macOS 审批队列验收夹具脚本
 ```
 
@@ -284,6 +283,7 @@ spec-delivery/
 
 ```bash
 python3 -B tests/test_delivery.py -v
+python3 -B tests/test_quality.py -v
 swiftc -typecheck skill/scripts/Approval.swift
 sh -n install.sh && bash -n install.sh && zsh -n install.sh
 ```

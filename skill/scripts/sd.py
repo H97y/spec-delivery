@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""OpenSpec 交付控制器。入口只接受请求，不接受审批值。"""
+"""OpenSpec 交付控制器。默认核验计划与交付证据，严格实例保留独立审批。"""
 
 import sys
 from pathlib import Path
@@ -75,9 +75,12 @@ def plan_files(s):
 
 
 def initial(s):
-    return {
+    result = {
         k: s[k] for k in ("id", "root", "instance", "branch", "base", "protocol", "project", "revision")
     }
+    if approval.automatic(s, "A"):
+        result["approvalMode"] = "auto"
+    return result
 
 
 def rule_hash(info):
@@ -183,6 +186,7 @@ def new(args):
         "请先核实本地 spec-driven 项目配置",
     )
     s = create(name)
+    s["approvalMode"] = args.approval_mode
     check_branch(s)
     s["tools"] = native.fingerprint()
     configure(s, args)
@@ -218,10 +222,24 @@ def prepare_a(s):
     evidence.begin_task(s)
 
 
+def check_scope(s):
+    """计划外的已有差异须保持原样，新增或修改文件必须已登记为目标。"""
+    if not approval.automatic(s, "A"):
+        return
+    need(s["targets"], f"请先用 SD revise {s['id']} A --target 文件 逐项登记实现和测试目标")
+    before, current = s["start"], workspace(s)
+    allowed = set(s["targets"] + s["generated"]) | {CHANGES + s["id"] + "/tasks.md"}
+    drift = sorted(path for path in set(before["files"]) | set(current["files"])
+                   if path not in allowed and any(before[key].get(path) != current[key].get(path)
+                                                  for key in ("files", "modes")))
+    need(not drift, f"范围外文件变化 {drift[:8]}，请核对来源，必要时 revise A")
+
+
 def a_body(s):
+    check_scope(s)
     need(
         s["plan"] == plan_files(s) and s["config"] == manifest(s["config"]),
-        "A 产物或配置变化，回到 DRAFT 重新审批",
+        "A 产物或配置变化，回到 DRAFT 重新检查",
     )
     return dict(
         **initial(s),
@@ -390,8 +408,10 @@ def inspect(s, uid):
     return approval.display(s, uid, body, details)
 
 
-def _format_test_command(name, progress, rule):
+def _format_test_command(name, progress, rule, red=False):
     parts = ["SD", "test", name, progress]
+    if red:
+        parts.append("--red")
     if rule.get("static"):
         parts.append("--static")
     if rule.get("timezone"):
@@ -462,6 +482,7 @@ def guide(s, details=False, offset=0, limit=20):
         epoch=s["epoch"],
         last=public_event(s.get("last")),
         progress=len(s["completed"]),
+        approvalMode=s.get("approvalMode", "strict"),
     )
     if stage == "ARCHIVED":
         need(
@@ -519,7 +540,7 @@ def guide(s, details=False, offset=0, limit=20):
                     result["next"] = "当前环境无可用本机审批端，保留待审请求供具备系统认证的环境处理"
                 return result
         if "B" in s["requests"]:
-            result.update(stage="ACCEPTED", next=f"SD archive {name}")
+            result.update(stage="READY_TO_ARCHIVE" if status == "passed" else "ACCEPTED", next=f"SD archive {name}")
         else:
             final = progress == "final"
             result.update(stage="VERIFYING" if final else "IMPLEMENTING", task=progress)
@@ -554,6 +575,23 @@ def guide(s, details=False, offset=0, limit=20):
                 ev_summary["missingScenarios"] = ev["missingScenarios"]
             result["evidence"] = ev_summary
             current = ev["inputs"]
+            if ev["reviewBlocked"]:
+                result.update(blocked=True, reason="审查存在阻塞项，修复后重测并重新审查",
+                              next=f"核对审查记录并修复，再执行 SD package {name}")
+                return result
+            if ev["failures"]:
+                failure = ev["failures"][0]
+                result.update(blocked=True, reason=str(failure["issues"])[:500],
+                              next=_format_test_command(name, progress, dict(
+                                  command=failure["command"], reports=failure["patterns"],
+                                  static=failure["static"], timezone=failure["timezone"]), red=failure["red"]))
+                return result
+            if ev["needsRed"]:
+                rule = next(rule for rule in s["requirements"][progress]["checks"] if not rule.get("static"))
+                result["next"] = _format_test_command(name, progress, rule, red=True)
+                result["nextCheck"] = rule
+                result["evidence"]["state"] = "red_needed"
+                return result
             if not ev["hasActualTest"] or missing_list or ev["missingScenarios"]:
                 if details:
                     result["missing"] = missing_list[offset : offset + limit]
@@ -698,7 +736,7 @@ def revise(s, args):
     s.pop("preview", None)
     s.pop("frozenPreview", None)
     s["stage"] = "DRAFT" if args.gate == "A" else "VERIFYING"
-    write(s, "重新送审", gate=args.gate)
+    write(s, "重新检查" if approval.automatic(s, args.gate) else "重新送审", gate=args.gate)
     return guide(s)
 
 
@@ -715,7 +753,7 @@ def dispatch(s, args, argv):
     if op == "revise":
         return revise(s, args)
     if op == "archive":
-        need(s["stage"] in ("AWAITING_B", "ARCHIVING"), "没有可归档候选")
+        need(s["stage"] in ("AWAITING_B", "READY_TO_ARCHIVE", "ARCHIVING"), "没有可归档候选")
         if s["stage"] == "ARCHIVING":
             approval.require(s, "A")
             body = approval.require(s, "B")
@@ -738,12 +776,16 @@ def dispatch(s, args, argv):
     )
     current = execution(s)
     if op == "request":
-        need(args.gate == "B", "审批阶段错误")
+        need(args.gate == "B", "检查阶段错误")
         body = b_body(s)
+        if approval.automatic(s, "B"):
+            need(not body["manual"], "证据无法自动核验，请分开运行或提供新鲜 JUnit XML / Jest JSON")
         archive.freeze(s, body["preview"])
         return approval.submit(s, "B", body)
     if op == "preview":
         need(current == "final", "任务未完成")
+        if approval.automatic(s, "B"):
+            evidence.verify(s, "final")
         return archive.prepare(s)
     if op == "package":
         return evidence.package(s, current)
@@ -819,6 +861,8 @@ def parser():
             cmd.add_argument("--details", action="store_true")
             cmd.add_argument("--offset", type=int, default=0)
             cmd.add_argument("--limit", type=int, default=20)
+        if op == "new":
+            cmd.add_argument("--approval-mode", choices=["auto", "strict"], default="auto")
         if op in ("new", "revise"):
             for key in ("target", "input", "generated", "exclude", "also"):
                 cmd.add_argument("--" + key, action="append", default=[])
@@ -963,10 +1007,11 @@ def main():
             result = dict(
                 blocked=True,
                 reason=str(e),
+                approvalMode=s.get("approvalMode", "strict"),
                 stage=s["stage"],
                 owner=owner_display(s),
                 owned=bool(who and is_owner(s, who)),
-                next="核对审批来源、差异和执行环境",
+                next="核对质量快照、差异和执行环境",
             )
             if s["stage"] == "ARCHIVING":
                 if archive.is_untouched_transaction(s):
@@ -997,7 +1042,7 @@ def main():
                         approval.require(s, "A", a_body(s))
                     except ValueError:
                         result.update(
-                            stage="DRAFT", next=f"核对规划和审批，需要修订时执行 SD revise {s['id']} A"
+                            stage="DRAFT", next=f"核对规划和范围，需要修订时执行 SD revise {s['id']} A"
                         )
                     else:
                         if "B" in s["requests"]:
@@ -1029,7 +1074,7 @@ def main():
             if op != "claim":
                 # 只有受控写操作记录新观察到的决定。查询不写状态，决策始终回查原件。
                 for gate, req in s["requests"].items():
-                    if gate == "takeover":
+                    if gate == "takeover" or approval.automatic(s, gate):
                         continue
                     status, _ = approval.record(s, gate)
                     observed = s.setdefault("observed", {})

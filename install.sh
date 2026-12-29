@@ -10,6 +10,7 @@ here="$(cd "$(dirname "$0")" && pwd -P)"
 
 show_help() {
   cat <<'EOF'
+新交付默认自动质量检查。仅需独立审批时使用 SD new ID --approval-mode strict。
 用法：
   ./install.sh                                      交互式选择客户端或单项目
   ./install.sh --clients <LIST> [--offline] [--dry-run]

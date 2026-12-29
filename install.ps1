@@ -7,6 +7,7 @@ $ManagePy = Join-Path $Here "manage.py"
 
 function Show-Help {
     Write-Output @"
+新交付默认自动质量检查。仅需独立审批时使用 SD new ID --approval-mode strict。
 用法：
   .\install.ps1                                        交互式选择客户端或单项目
   .\install.ps1 --clients <LIST> [--offline] [--dry-run]

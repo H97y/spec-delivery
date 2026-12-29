@@ -673,7 +673,7 @@ def main():
         print("其他插件和项目技能沿用客户端配置")
         return
     report = doctor()
-    print("上游方法请通过原安装渠道维护。首次启用、更新后需在实际客户端检查启动注入、Plan 模式及身份认证。")
+    print("上游方法请通过原安装渠道维护。新实例默认自动质量检查。独立审批仅用于 strict 实例与失联接管。在途实例保留原控制器。")
     print("兼容性", json.dumps(report, ensure_ascii=False))
     changes = []
 

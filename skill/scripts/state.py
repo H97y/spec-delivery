@@ -34,6 +34,7 @@ CLIENT_SESSION_VARS = (
     ("CODEX_THREAD_ID", "codex"),
     ("ANTIGRAVITY_CONVERSATION_ID", "antigravity"),
     ("CLAUDE_SESSION_ID", "claude"),
+    ("CLAUDE_CODE_SESSION_ID", "claude"),
 )
 PUBLIC_EVENT_FIELDS = (
     "time",
@@ -332,6 +333,8 @@ def diff_text(s):
 def resolve_session():
     """解析来源绑定的会话 key、客户端、来源类型与原始 ID；客户端变量严格优先于 SD_SESSION。"""
     found = [(var, cli, os.getenv(var)) for var, cli in CLIENT_SESSION_VARS if os.getenv(var)]
+    if len(found) > 1 and len({(cli, value) for _, cli, value in found}) == 1:
+        found = found[:1]
     if len(found) > 1:
         names = ", ".join(var for var, _, _ in found)
         raise ValueError(f"检测到多个客户端会话变量冲突（{names}），请清理多余变量以明确当前会话")

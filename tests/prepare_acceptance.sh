@@ -17,7 +17,7 @@ trial="$(mktemp -d)"
 cd "$trial"
 trial="$(pwd -P)"
 printf '隔离目录 %s\n' "$trial"
-unset CODEX_HOME CLAUDE_CONFIG_DIR CODEX_THREAD_ID CLAUDE_SESSION_ID CLAUDECODE ANTIGRAVITY_CONVERSATION_ID ANTIGRAVITY_AGENT GIT_DIR GIT_INDEX_FILE GIT_WORK_TREE GIT_CONFIG_GLOBAL PYTHONPATH
+unset CODEX_HOME CLAUDE_CONFIG_DIR CODEX_THREAD_ID CLAUDE_SESSION_ID CLAUDE_CODE_SESSION_ID CLAUDECODE ANTIGRAVITY_CONVERSATION_ID ANTIGRAVITY_AGENT GIT_DIR GIT_INDEX_FILE GIT_WORK_TREE GIT_CONFIG_GLOBAL PYTHONPATH
 export HOME="$trial/home" GIT_CONFIG_NOSYSTEM=1 PYTHONDONTWRITEBYTECODE=1
 export PATH="$(dirname "$python_bin"):$PATH"
 mkdir -p "$HOME/.gemini" repo/openspec
@@ -52,7 +52,7 @@ def sd(action, *args):
     return json.loads(output)
 
 
-sd("new", "--target", "page.txt")
+sd("new", "--approval-mode", "strict", "--target", "page.txt")
 while files:
     info = sd("plan")
     path = next(p for p in files if p.split(".")[0].split("/")[0] == info["artifactId"])

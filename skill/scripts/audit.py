@@ -89,7 +89,7 @@ def valid_task_step(raw, a_data):
 
 def verify_archived_gate(s, gate, archived_at):
     status, data = approval.record(s, gate)
-    if status == "approved":
+    if status in ("approved", "passed"):
         return data
     if status == "revoked" and archived_at:
         uid = approval.valid_id(s["requests"][gate]["request"])
@@ -305,7 +305,7 @@ def check(args):
                 if s["stage"] == "DRAFT":
                     continue
                 status, body = approval.record(s, "A")
-                if status in ("pending", "approved"):
+                if status in ("pending", "approved", "passed"):
                     local = path[len(match) :]
                     if local == "tasks.md":
                         step = valid_task_step(raw_at(new, path), body)
@@ -407,7 +407,7 @@ def check(args):
                     is None
                 ):
                     bad.append("主规格与归档收据不符 " + spec_path)
-    need(not bad, "；".join(bad[:12]) + "。请核对实际差异与审批记录，勿补造归档")
+    need(not bad, "；".join(bad[:12]) + "。请核对实际差异与质量快照或审批记录，勿补造归档")
     return dict(result="通过", paths=len(inspected), active=list(active))
 
 

@@ -1,4 +1,4 @@
-"""提交只读审阅请求。决定只能通过独立审批程序写入。"""
+"""共用不可变快照。自动检查只产生质量结果，严格请求由独立审批端决定。"""
 
 import json
 import re
@@ -20,6 +20,12 @@ def file_for(uid):
     return QUEUE / (valid_id(uid) + ".json")
 
 
+def automatic(s, gate):
+    mode = s.get("approvalMode", "strict")
+    need(mode in ("auto", "strict"), "不兼容的实例模式，请使用原控制器")
+    return mode == "auto" and gate in ("A", "B")
+
+
 def submit(s, gate, body):
     digest = signature(body)
     prev = s["requests"].get(gate)
@@ -37,9 +43,16 @@ def submit(s, gate, body):
         revision=s["revision"],
         time=now(),
     )
-    secure(QUEUE)
     path = instance_dir(s)
     save(path / "snapshots" / (uid + ".json"), body)
+    if automatic(s, gate):
+        need(body.get("approvalMode") == "auto" and not body.get("manual"), "仍有未解决的验证项")
+        request["status"] = "passed"
+        s["requests"][gate] = request
+        s["stage"] = "IMPLEMENTING" if gate == "A" else "READY_TO_ARCHIVE"
+        write(s, "质量检查通过", request=uid, gate=gate)
+        return request
+    secure(QUEUE)
     save(file_for(uid), request)
     save(path / "approvals" / (uid + ".json"), request)
     s["requests"][gate] = request
@@ -54,7 +67,6 @@ def record(s, gate):
     need(req, f"缺少 {gate} 请求")
     uid = valid_id(req["request"])
     path = instance_dir(s)
-    need(load(file_for(uid)) == req == load(path / "approvals" / (uid + ".json")), "请求引用不一致")
     need(
         req["gate"] == gate
         and req["instance"] == s["instance"]
@@ -66,6 +78,14 @@ def record(s, gate):
     )
     data = load(path / "snapshots" / (uid + ".json"))
     need(signature(data) == req["digest"], "请求快照异常")
+    if automatic(s, gate):
+        need(req.get("status") == "passed" and data.get("approvalMode") == "auto"
+             and not data.get("manual"), "质量快照与实例不匹配")
+        if gate == "B":
+            need(data["a"] == s["requests"]["A"], "候选引用的计划变化")
+        return "passed", data
+    need("status" not in req and (gate == "takeover" or "approvalMode" not in data), "严格审批与质量快照不可混用")
+    need(load(file_for(uid)) == req == load(path / "approvals" / (uid + ".json")), "请求引用不一致")
     decision = DECISIONS / (uid + ".json")
     if not decision.exists():
         return "pending", data
@@ -81,7 +101,7 @@ def record(s, gate):
 
 def require(s, gate, body=None):
     status, data = record(s, gate)
-    need(status == "approved", f"{gate} 未获批准或已撤回：{status}")
+    need(status == ("passed" if automatic(s, gate) else "approved"), f"{gate} 未获批准或已撤回：{status}")
     need(body is None or body == data, f"{gate} 输入变化，请重新审阅")
     return data
 

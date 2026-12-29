@@ -37,6 +37,33 @@
 - **受保护路径审计与钩子**：`SD audit` 从 Git 差异反查 `openspec/specs/` 与 `openspec/changes/` 并按收据核对主规格完整性（不误报普通业务或文档提交），支持 `--change`、`--since` 和 `--staged`（按索引核对本次归档涉及文件），可通过 `SD hook --install` 安装非覆盖式 `pre-commit` 钩子。
 - **多客户端统一托管与严格安装器**：`manage.py` 与 POSIX 兼容的 `install.sh` 维护共享技能入口 `~/.agents/skills/spec-delivery/` 及 Claude Code、Codex、Antigravity 的路由标记段，支持按需选择、预览零写入、独立 `--update-grilling`、带父目录边界校验与原子回滚的单项目挂载、严格参数校验及安全回滚。
 
+## 上下文成本与模型注意力
+
+更长的上下文窗口不等于能可靠遵循更多规则。spec-delivery 采用**短入口、按阶段读取、确定性程序校验**：全局路由只负责分流，`SKILL.md` 只说明入口和约束，详细参考按需读取；`SD next` 返回持久化阶段和下一步，`SD read` 按阶段加载原生方法，长正文先返回目录，证据及快照留在本地而非反复粘贴进提示词。不要求模型记住每条历史规则，也不靠延长提示词保证质量。
+
+### 实测文本载荷
+
+测量快照：本仓库 `b5ecaea`，OpenSpec 2.4.2、Superpowers 7.1.0 及当时安装的 grilling 正文（2026-12-29，macOS）。以下为实际 Unicode 字符数与 UTF-8 字节数，不是模型 token 数。
+
+| 对比场景（示例，一次读取，不累计历史） | 字符 | 字节 | 相对全量正文基准减少（字节） |
+| --- | ---: | ---: | ---: |
+| 一次性加载基准：路由 + 入口 + 3 份参考 + 10 项上游方法正文 | 112,322 | 120,447 | — |
+| 入口：440 B 路由 + 1,947 B SKILL.md | 1,175 | 2,387 | 98.0% |
+| 规划示例：入口 + baseline.md + plan.md + `SD read grilling` | 6,725 | 11,807 | 90.2% |
+| 实施示例：入口 + run.md + TDD、代码审查两个 `SD read` 输出 | 16,318 | 20,638 | 82.9% |
+
+长方法的目录优先机制单独比较实际命令标准输出（同机运行 `SD read NAME` 和 `SD read NAME --full`）：
+
+| 上游方法 | 完整输出（B） | 默认输出（B） | 减少 |
+| --- | ---: | ---: | ---: |
+| openspec-archive-change | 19,159 | 591 | 96.9% |
+| superpowers:executing-plans | 20,042 | 934 | 95.3% |
+| superpowers:subagent-driven-development | 20,181 | 1,043 | 94.8% |
+
+**复现与边界**：统计 `manage.py` 的 `RULE`、`skill/SKILL.md`、`skill/references/*.md` 和 `SD path NAME` 对应的原生技能正文（去掉 YAML frontmatter，首尾 trim），以及 `SD read NAME | wc -c` / `SD read NAME --full | wc -c` 的输出。10 项上游方法为 openspec、openspec-archive-change、openspec-sync-specs、grilling 和 `skill/scripts/native.py` 的 6 项 `CORE` Superpowers 方法。默认长正文阈值为 16,000 字符，入口正文通过 ≤2,048 字节回归约束。文件版本、路径长度及所需方法会改变数值；全量基准是用于说明按需载荷的假设对照，不是其他 Agent 的默认消耗，也不是整次任务的 token 节省率。未计用户需求、系统提示、其他技能描述、代码、工具协议、日志及历史消息。不同模型分词器和客户端缓存策略不同，实际 token、累计开销、注意力和遵循率有待在同模型、同任务、同预算的 A/B 实验中测量。
+
+设计动机可参考 [Lost in the Middle (TACL 2024)](https://aclanthology.org/2024.tacl-1.9/) 与 [Context Length Alone Hurts LLM Performance Despite Perfect Retrieval (Findings of EMNLP 2025)](https://aclanthology.org/2025.findings-emnlp.1264/)：长输入下相关信息的位置及输入长度可能影响任务表现。这些研究不直接证明 spec-delivery 的提升幅度；本工具用可审计的程序约束保证门禁不被轻易跳过，降低对模型长上下文记忆的依赖。
+
 ## 交付状态机与流程总览
 
 ### 默认模式：自动质量校验

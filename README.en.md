@@ -37,6 +37,33 @@ New changes use **automatic quality checks** by default. The agent works from th
 - **Protected-path audit and Git hook**: `SD audit` inspects Git diffs under `openspec/specs/` and `openspec/changes/` and verifies receipt-expected main specs (no false positives on ordinary code or doc commits). Supports `--change`, `--since`, and `--staged` (index-level check for touched archive receipts), with a non-overwriting `SD hook --install` for `pre-commit`.
 - **Multi-client management and strict installers**: `manage.py`, POSIX `install.sh`, and Windows `install.ps1` maintain the shared skill entry `~/.agents/skills/spec-delivery/` and managed route blocks for Claude Code, Codex, and Antigravity, with opt-in client selection, zero-write dry runs, isolated `--update-grilling`, parent-validated atomic project linking with rollback, and safe rollback of global syncs.
 
+## Context Cost and Model Attention
+
+A larger context window does not guarantee reliable instruction following. spec-delivery uses a **compact entry point, stage-specific loading, and deterministic program checks**. The global route delegates to the skill; `SKILL.md` provides entry rules, and detailed references load on demand. `SD next` retrieves persisted stage and next action; `SD read` loads native methods with stage constraints and shows an outline for large bodies. Evidence and snapshots stay on disk rather than being repeatedly pasted into the prompt. Quality does not depend on the model remembering every historical instruction.
+
+### Measured text payload
+
+Snapshot: repository revision `b5ecaea`, OpenSpec 2.4.2, Superpowers 7.1.0, and the installed grilling body (2026-12-29, macOS). Values are measured Unicode characters and UTF-8 bytes, not model tokens.
+
+| Example payload (one read, excluding accumulated history) | Characters | Bytes | Byte reduction vs. eager baseline |
+| --- | ---: | ---: | ---: |
+| Eager baseline: route + entry + 3 references + 10 upstream method bodies | 112,322 | 120,447 | — |
+| Entry: 440 B route + 1,947 B SKILL.md | 1,175 | 2,387 | 98.0% |
+| Planning example: entry + baseline.md + plan.md + `SD read grilling` | 6,725 | 11,807 | 90.2% |
+| Implementation example: entry + run.md + TDD and code-review `SD read` outputs | 16,318 | 20,638 | 82.9% |
+
+The outline-first mechanism for large methods is measured separately using actual command stdout (`SD read NAME` and `SD read NAME --full` on the same computer):
+
+| Upstream method | Full output (B) | Default output (B) | Reduction |
+| --- | ---: | ---: | ---: |
+| openspec-archive-change | 19,159 | 591 | 96.9% |
+| superpowers:executing-plans | 20,042 | 934 | 95.3% |
+| superpowers:subagent-driven-development | 20,181 | 1,043 | 94.8% |
+
+**Reproduction and limitations:** Count `RULE` in `manage.py`, `skill/SKILL.md`, `skill/references/*.md`, the native skill bodies resolved by `SD path NAME` (remove YAML frontmatter and trim the body), and stdout via `SD read NAME | wc -c` / `SD read NAME --full | wc -c`. The ten methods are openspec, openspec-archive-change, openspec-sync-specs, grilling, and the six Superpowers methods in `CORE` in `skill/scripts/native.py`. The default large-body cutoff is 16,000 characters; the entry file has a ≤2,048-byte regression guard. Versions, path lengths, and chosen methods affect the values. The eager baseline is hypothetical, not another agent's default behavior or a whole-task token-savings measurement. User requests, system prompts, other skill descriptions, code, tool protocol, logs and history are excluded. Tokenizers and caching differ across models and clients; actual input tokens, cumulative cost, attention, and instruction-following rates require controlled A/B tests with the same model, task and budget.
+
+The rationale is consistent with [Lost in the Middle (TACL 2024)](https://aclanthology.org/2024.tacl-1.9/) and [Context Length Alone Hurts LLM Performance Despite Perfect Retrieval (Findings of EMNLP 2025)](https://aclanthology.org/2025.findings-emnlp.1264/): relevant-information position and input length can affect task performance. These studies do not directly establish spec-delivery's effect size; auditable program checks reduce reliance on long-context recall for enforcing quality gates.
+
 ## Delivery State Machine
 
 ### Default mode: automatic quality checks

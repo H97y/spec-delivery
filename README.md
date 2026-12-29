@@ -30,7 +30,7 @@
 
 - **单一状态引导入口（`SD next [ID]`）**：只读返回有界紧凑状态（实例、阶段、执行权归属、证据完整性统计、`nextCheck` 与可执行下一步命令），大量缺口用 `--details --offset --limit` 分页；支持无参数发现未完成 `ARCHIVING` 事务（附 `archivingOwners`），`queue` 经过 shell 安全引用并提供 `queueArgv`；`DRAFT` 阶段不提前吐出未登记模板。
 - **按需受控方法读取与能力矩阵（`SD read` / `SD doctor`）**：`SD read --change` 与 `SD next` 共用实时阶段计算（漂移时明示未核实）；正文超过 16,000 字符时仅返回大小提醒、标题目录与按需参数（`--section` / `--offset` / `--limit` / `--full`）。`SD doctor` 输出 `planning`、`implement`、`sync`、`approval`、`archive` 五阶段 `capabilities` 矩阵。
-- **独立审批队列（`skill/scripts/Approval.swift`）**：macOS 上由用户主动打开，使用 `LocalAuthentication` 逐次认证，待审项按时间倒序置顶；确认前后二次核对实际内容与工作区，支持稍后处理（重开）、拒绝、撤回未归档决定与崩溃接管。
+- **可选独立审批队列（`skill/scripts/Approval.swift`）**：macOS 上由用户主动打开，使用 `LocalAuthentication` 逐次认证，待审项按时间倒序置顶；确认前后二次核对实际内容与工作区，支持稍后处理（重开）、拒绝、撤回未归档决定与崩溃接管。
 - **无新增提交即可差异审查**：基于任务开始与登记基线的快照生成单任务和全变更差异包（`SD package`），无需为了审查工具强行创建中间 commit，也不删除 `.superpowers/sdd/` 证据。
 - **测试与审查**。逐项登记实现和测试文件为 `--target`，任务声明 `- Verify:`。每项先用声明的命令复现 RED，再修改、重跑同一命令并完成其余必验项。自动模式的审查文件以 `Result: PASS` 或 `Result: BLOCKED` 开头，下一行起写实质依据。按规范或风险需要独立审查时用 `--mode sdd`。控制器核对记录与快照，审查者独立性和判断质量由执行方确认。
 - **预检与确定性归档**：`SD preview` 在工作区内被 Git 忽略的隔离副本中完成主规格合并，`SD request B` 校验并冻结字节；`SD archive` 在工作树排他锁下先做归档后全仓严格预检与写前二次核验，只应用冻结的字节并支持中断恢复；零落盘事务经严格核验后可由 `SD revise` 安全退出，已落盘事务禁止重置。
@@ -169,7 +169,7 @@ python3 -I -B "$HOME/.agents/skills/spec-delivery/scripts/sd.py" doctor
 - **Claude Code**：`/spec-delivery`
 - **Antigravity / 自然语言**：“按交付流程处理……”
 
-> 首次部署或更新上游插件后，请在新会话中验证启动注入、Plan 模式、`/grill-me` 与技能自动发现行为。
+> 首次部署或更新上游插件后，建议在新会话中验证启动注入、Plan 模式、`/grill-me` 与技能自动发现行为。旧会话可重新读取最新版 `spec-delivery` 后启动新变更；已创建的实例保留原模式。
 
 ## 端到端工作流与命令速查
 
@@ -280,6 +280,8 @@ spec-delivery/
 - **本地边界说明**：审批端与执行端在同一登录用户下运行，脚本能够拦截正常路径的跳过、自批、缓存篡改与漏测；但无法阻止同用户拥有写权限的进程直接修改文件、替换校验器或跳过本地 Git 钩子。需要强防篡改时，应配合远端独立 CI 验签与受保护分支规则。
 
 ## 测试与维护
+
+本版在 macOS 上独立复跑了 35 项既有回归与 8 项自动门禁测试，共 43 项全部通过；真实 Codex、Claude Code CLI 已读取自动门禁状态（使用模拟模型请求）。Antigravity 图形端、手机及 Linux / Windows 真机完整验收仍需补充。
 
 ```bash
 python3 -B tests/test_delivery.py -v

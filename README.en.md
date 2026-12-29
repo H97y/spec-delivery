@@ -30,7 +30,7 @@ New changes use **automatic quality checks** by default. The agent works from th
 
 - **Single state-guided entry (`SD next [ID]`)**: Read-only and bounded compact output (instance, stage, ownership, evidence integrity counts, `nextCheck`, and the next executable command), with `--details --offset --limit` pagination for large backlogs. Discovers unfinished `ARCHIVING` transactions without arguments (with `archivingOwners`), quotes `queue` safely for the shell alongside structured `queueArgv`, and never leaks unregistered templates during `DRAFT`.
 - **Controlled on-demand method loading & capability matrix (`SD read` / `SD doctor`)**: `SD read --change` shares real-time stage computation with `SD next` (explicitly flagging unverified state on drift). Bodies over 16,000 characters show a size advisory, heading outline, and on-demand flags (`--section` / `--offset` / `--limit` / `--full`) instead of flooding context. `SD doctor` reports a five-stage `capabilities` matrix (`planning`, `implement`, `sync`, `approval`, `archive`).
-- **Independent approval queue (`skill/scripts/Approval.swift` and desktop backends)**: Opened manually by the user; verifies OS authentication per decision on macOS (`LocalAuthentication`), lists pending requests newest-first, double-checks inspected contents before and after authentication, and supports defer (reopen), reject, revoke (for unarchived decisions), and takeover requests.
+- **Optional independent approval queue (`skill/scripts/Approval.swift` and desktop backends)**: Opened manually by the user; verifies OS authentication per decision on macOS (`LocalAuthentication`), lists pending requests newest-first, double-checks inspected contents before and after authentication, and supports defer (reopen), reject, revoke (for unarchived decisions), and takeover requests.
 - **Commit-free diff review**: Generates per-task and full-change diff packages (`SD package`) from task-start and baseline snapshots without forcing intermediate commits or deleting `.superpowers/sdd/` evidence.
 - **Tests and review.** Register each implementation and test file with `--target` and declare checks with `- Verify:`. Reproduce a failing test for each task, implement the change, rerun the same command, then complete the other checks. In auto mode the review file starts with `Result: PASS` or `Result: BLOCKED` followed by substantive findings. Use `--mode sdd` when policy or risk requires independent review. The controller binds records to snapshots. The operator must verify reviewer independence and judgment.
 - **Preflight and deterministic archive**: `SD preview` merges main specs in a Git-ignored isolated copy inside the workspace; `SD request B` validates and freezes the bytes; `SD archive` acquires an exclusive worktree lock, runs full-repo strict validation preflight and a second pre-write check, applies only frozen bytes, and supports crash recovery. Truly untouched (zero-write) `ARCHIVING` transactions can exit safely via `SD revise`; once any write or move has occurred, resetting is forbidden.
@@ -171,7 +171,7 @@ Daily invocation:
 - **Claude Code**: `/spec-delivery`
 - **Antigravity / natural language**: “follow the spec-delivery workflow…” (or “按交付流程处理……”)
 
-> After initial setup or upstream plugin updates, verify startup injection, Plan mode, `/grill-me`, and skill auto-discovery in a fresh session.
+> After initial setup or upstream plugin updates, verify startup injection, Plan mode, `/grill-me`, and skill auto-discovery in a fresh session. An existing session can start a new change after re-reading the latest `spec-delivery` skill; existing instances retain their original mode.
 
 ## End-to-End Quick Start
 
@@ -283,6 +283,8 @@ spec-delivery/
 - **Same-UID threat boundary**: Because the approval UI and controller share the login user, scripts stop normal-path skips, self-approvals, cache tampering, and missed tests, but cannot prevent a same-UID process with write permissions from modifying files directly, replacing validators, or bypassing local Git hooks. For stronger tamper resistance, pair with remote independent CI verification and protected branch rules.
 
 ## Testing & Maintenance
+
+All 43 tests (35 existing regressions and 8 automatic quality-gate tests) passed in an independent macOS rerun. Real Codex and Claude Code CLIs read automatic gate state using simulated model requests. Full acceptance on the Antigravity GUI, mobile clients, and native Linux / Windows machines remains to be verified.
 
 ```bash
 python3 -B tests/test_delivery.py -v

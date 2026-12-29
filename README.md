@@ -22,13 +22,14 @@
 
 ## 核心特性
 
-- **单一状态引导入口（`SD next [ID]`）**：只读返回变更实例、阶段、执行权归属、缺口和下一步命令；在 `DRAFT` 阶段不提前吐出未登记模板，避免跳过 `SD plan`。
+- **单一状态引导入口（`SD next [ID]`）**：只读返回有界紧凑状态（实例、阶段、执行权归属、证据完整性统计、`nextCheck` 与可执行下一步命令），大量缺口用 `--details --offset --limit` 分页；支持无参数发现未完成 `ARCHIVING` 事务（附 `archivingOwners`），`queue` 经过 shell 安全引用并提供 `queueArgv`；`DRAFT` 阶段不提前吐出未登记模板。
+- **按需受控方法读取与能力矩阵（`SD read` / `SD doctor`）**：`SD read --change` 与 `SD next` 共用实时阶段计算（漂移时明示未核实）；正文超过 16,000 字符时仅返回大小提醒、标题目录与按需参数（`--section` / `--offset` / `--limit` / `--full`）。`SD doctor` 输出 `planning`、`implement`、`sync`、`approval`、`archive` 五阶段 `capabilities` 矩阵。
 - **独立审批队列（`skill/scripts/Approval.swift`）**：macOS 上由用户主动打开，使用 `LocalAuthentication` 逐次认证，待审项按时间倒序置顶；确认前后二次核对实际内容与工作区，支持稍后处理（重开）、拒绝、撤回未归档决定与崩溃接管。
 - **无新增提交即可差异审查**：基于任务开始与批准基线的快照生成单任务和全变更差异包（`SD package`），无需为了审查工具强行创建中间 commit，也不删除 `.superpowers/sdd/` 证据。
-- **快照绑定的测试与审查证据**：通过 `tasks.md` 中的 `- Verify:` 声明验收条件，显式执行 `SD test` 采集日志、退出码与 JUnit XML / Jest JSON 报告明细；历史拼错或临时探索失败命令不会永久阻塞验收。
-- **隔离合并预览 + 确定性归档**：`SD preview` 在工作区内被 Git 忽略的隔离副本中完成主规格合并，`SD request B` 校验并冻结字节，`SD archive` 只应用已批准字节并支持中断恢复与收据核对。
-- **受保护路径审计与钩子**：`SD audit` 从 Git 差异反查 `openspec/specs/` 与 `openspec/changes/`（不误报普通业务或文档提交），支持 `--change`、`--since` 和 `--staged`，可通过 `SD hook --install` 安装非覆盖式 `pre-commit` 钩子。
-- **多客户端统一托管**：`manage.py` 维护共享技能入口 `~/.agents/skills/spec-delivery/` 及 Claude Code、Codex、Antigravity 的路由标记段，支持预览、同步、检查与安全回滚。
+- **快照绑定的测试与审查证据**：通过 `tasks.md` 中的 `- Verify:` 声明验收条件，显式执行 `SD test` 采集日志、退出码与 JUnit XML / Jest JSON 报告明细（按独立批次解析多段输出，阻断零用例/全跳过/失败，多通过批次标人工复核；`final` 仅在报告类或文件可证明覆盖时才允许宽命令替代窄命令；历史拼错或临时探索失败命令不会永久阻塞验收）。
+- **预检与确定性归档**：`SD preview` 在工作区内被 Git 忽略的隔离副本中完成主规格合并，`SD request B` 校验并冻结字节；`SD archive` 在工作树排他锁下先做归档后全仓严格预检与写前二次核验，只应用已批准字节并支持中断恢复；零落盘事务经严格核验后可由 `SD revise` 安全退出，已落盘事务禁止重置。
+- **受保护路径审计与钩子**：`SD audit` 从 Git 差异反查 `openspec/specs/` 与 `openspec/changes/` 并按收据核对主规格完整性（不误报普通业务或文档提交），支持 `--change`、`--since` 和 `--staged`（按索引核对本次归档涉及文件），可通过 `SD hook --install` 安装非覆盖式 `pre-commit` 钩子。
+- **多客户端统一托管与严格安装器**：`manage.py` 与 POSIX 兼容的 `install.sh` 维护共享技能入口 `~/.agents/skills/spec-delivery/` 及 Claude Code、Codex、Antigravity 的路由标记段，支持按需选择、预览零写入、独立 `--update-grilling`、带父目录边界校验与原子回滚的单项目挂载、严格参数校验及安全回滚。
 
 ## 交付状态机与流程总览
 
@@ -113,7 +114,7 @@ python3 -I -B "$HOME/.agents/skills/spec-delivery/scripts/sd.py" doctor
 
 也可手动复制或软链：`ln -s /path/to/spec-delivery/skill /path/to/your-project/.agents/skills/spec-delivery`。
 
-> 注意：运行 `./install.sh --project` 时会跳过已有同名文件、目录或指向别处的软链，不会覆盖用户内容。
+> 注意：`./install.sh --project` 会预检全部父目录与同名冲突；发现已有同名文件/目录、指向别处的软链或符号链接父目录时直接报错并回滚（不会跳过、覆盖或残留半成品）。在 Git 仓库根挂载时会自动在本地 `.git/info/exclude` 写入托管排除块（不修改 `.gitignore`）。
 
 ### 两种方式差异
 
@@ -130,11 +131,11 @@ python3 -I -B "$HOME/.agents/skills/spec-delivery/scripts/sd.py" doctor
 | 命令 | 作用 |
 | --- | --- |
 | `python3 -B manage.py --list` | 查看受管的客户端路由、原生资源、Superpowers 与不干预的用户技能 |
-| `python3 -B manage.py --dry-run [--offline]` | 预览变更，不写入文件 |
+| `python3 -B manage.py --dry-run [--offline]` | 预览变更，不写入文件（支持与 `--link-project` / `--update-grilling` / `--clients` 组合） |
 | `python3 -B manage.py --sync [--clients LIST] [--offline]` | 按所选客户端（`claude,codex,antigravity` 或 `all`）部署，未传时沿用上次选择；每次写入均生成私有备份 |
-| `python3 -B manage.py --link-project PATH` | 将 `skill/` 软链挂载到单个目标项目（不修改全局配置） |
+| `python3 -B manage.py --link-project PATH [--dry-run]` | 校验父级边界并原子将 `skill/` 软链挂载到单个目标项目（Git 仓根写入 `.git/info/exclude`，失败完整回滚，不改全局配置） |
 | `python3 -B manage.py --check [--clients LIST] [--offline]` | 检查待同步差异与上游脚本兼容性 |
-| `python3 -B manage.py --update-grilling` | 更新管理器维护的私有 `grilling` 副本（不覆盖用户自有安装） |
+| `python3 -B manage.py --update-grilling [--dry-run]` | 仅更新管理器维护的私有 `grilling` 副本与备份（不修改客户端配置，不覆盖用户自有安装） |
 | `python3 -B manage.py --rollback` | 按最新有效备份安全回滚（检测到手动修改、协议冲突或在途事务时停止） |
 
 部署位置与客户端托管范围（支持 `CLAUDE_CONFIG_DIR` 与 `CODEX_HOME` 环境变量）：
@@ -155,57 +156,65 @@ python3 -I -B "$HOME/.agents/skills/spec-delivery/scripts/sd.py" doctor
 
 ## 端到端工作流与命令速查
 
-下文 `SD` 指：
+先定义兼容 `zsh`、`bash` 与 `sh` 的 shell 函数（避免将含空格的命令串直接放进变量）：
 
-```bash
-SD="python3 -I -B $HOME/.agents/skills/spec-delivery/scripts/sd.py"
+```sh
+# 全局安装
+SD() {
+  python3 -I -B "$HOME/.agents/skills/spec-delivery/scripts/sd.py" "$@"
+}
+# 单项目挂载时改为：
+# SD() { python3 -I -B ".agents/skills/spec-delivery/scripts/sd.py" "$@"; }
 ```
 
 在**目标 Git 项目的根目录**且处于**专用分支**上执行：
 
-```bash
-# 0. 检查当前状态或新建变更
-$SD next
-$SD new my-change --target src/label.mjs --target src/label.test.mjs
+```sh
+# 0. 检查当前状态或新建变更（纯终端无客户端会话变量时，生成一次唯一 ID 并在本终端复用）
+export SD_SESSION="$(uuidgen)"
+SD next
+SD new my-change --target src/label.mjs --target src/label.test.mjs
 
 # 1. 按依赖顺序逐项获取 OpenSpec 模板与规则并编写产物（proposal / design / specs / tasks）
-$SD plan my-change
+SD plan my-change
 
 # 2. 申请 Gate A（支持修订后增量补齐 --target / --input / --also / --exclude / --mode）
-$SD request my-change A
+SD request my-change A
 # 用户在 macOS 终端自行打开审批队列完成认证：
 swift "$HOME/.agents/skills/spec-delivery/scripts/Approval.swift"
+# 单项目挂载时改为：
+# swift ".agents/skills/spec-delivery/scripts/Approval.swift"
 
 # 3. 实施每个任务（示例：Task 1.1）
-$SD test my-change 1.1 --red -- node --test label.test.mjs
-$SD test my-change 1.1 -- node --test label.test.mjs
-$SD package my-change                                          # 可选：先查看任务差异包
-$SD review my-change 1.1 --kind self --file .superpowers/sdd/review-1.1.md
-$SD done my-change 1.1
+SD test my-change 1.1 --red -- node --test src/label.test.mjs
+SD test my-change 1.1 -- node --test src/label.test.mjs
+SD package my-change                                          # 可选：先查看任务差异包
+SD review my-change 1.1 --kind self --file .superpowers/sdd/review-1.1.md
+SD done my-change 1.1
 
-# 4. 最终验证与 B 前隔离合并预览
-$SD test my-change final -- node --test
-$SD review my-change final --kind self --file .superpowers/sdd/review-final.md
-$SD preview my-change                                          # 仅在返回的 copy 目录编辑合并后的主规格
-$SD request my-change B
+# 4. 最终验证与 B 前隔离合并预览（重跑原命令，或通过 JUnit/Jest 报告证明覆盖目标文件）
+SD test my-change final --report target/junit.xml -- node --test --test-reporter=junit --test-reporter-destination=target/junit.xml
+SD review my-change final --kind self --file .superpowers/sdd/review-final.md
+SD preview my-change                                          # 仅在返回的 copy 目录编辑合并后的主规格
+SD request my-change B
 # 用户在独立审批队列验收并授权归档
 
 # 5. 确定性归档与审计
-$SD archive my-change
-$SD audit --change my-change
-$SD hook --install                                             # 可选：安装非覆盖式 pre-commit 钩子
+SD archive my-change
+SD audit --change my-change
+SD hook --install                                             # 可选：安装非覆盖式 pre-commit 钩子
 ```
 
 ### 关键约定
 
-- **会话与执行权**：写操作优先自动识别 `CODEX_THREAD_ID`、`ANTIGRAVITY_CONVERSATION_ID` 或 `CLAUDE_SESSION_ID`；无内置变量时设置一次唯一 `SD_SESSION`（可配合 `SD_CLIENT`）并在本会话保持。正常交接用 `SD release ID` → `SD claim ID`；原会话失联时用 `SD claim ID --request-takeover` 经审批队列确认接管。
+- **会话与执行权**：持有人身份绑定“来源 + 客户端 + 会话 ID”。写操作优先自动识别 `CODEX_THREAD_ID`、`ANTIGRAVITY_CONVERSATION_ID` 或 `CLAUDE_SESSION_ID`（存在多个客户端会话变量时报错提示清理）；无内置变量时用 `export SD_SESSION="$(uuidgen)"` 并在本终端保持（禁止跨终端照抄固定 ID，可配合 `SD_CLIENT`）。正常交接用 `SD release ID` → `SD claim ID`；原会话失联时用 `SD claim ID --request-takeover` 经审批队列确认接管。
 - **`tasks.md` 验证声明**：每个任务复选框后需至少一条 `- Verify:` JSON 声明，例如：
   ```markdown
   - Verify: {"command":["mvn","test"],"timezone":"UTC","reports":["target/surefire-reports/TEST-*.xml"],"classes":["example.LabelTest"]}
   ```
   静态检查可单列 `"static":true`，不能替代实际测试。
 - **`--mode` 审查门禁语义**：默认 `--mode inline` 允许 `--kind self` 或 `independent`；`--mode sdd` 强制每项任务及 `final` 均登记 `--kind independent` 独立审查（仅控制审查门禁，不调用 Superpowers 端到端执行器）。
-- **`SD revise ID A/B`**：默认增量保留已配置的 `--target`、`--input`、`--generated`、`--also`、`--exclude` 与 `--mode`；仅在需要整体清空范围重设时显式加 `--reset-scope`。
+- **`SD revise ID A/B`**：`revise A` 默认增量保留已配置的 `--target`、`--input`、`--generated`、`--also`、`--exclude` 与 `--mode`（仅在需要整体清空重设范围时显式加 `--reset-scope`；受保护基线因其他已批准变更归档而更新时可加 `--refresh-baseline`）。`revise B` 仅用于保留 A 并重验候选/预览（传入范围、模式或基线参数会被拒绝并提示改用 `revise A`；对于经严格核验尚未发生任何落盘或移动的 `ARCHIVING` 事务，也可安全退出并重新验收）。
 
 ## 仓库结构
 
@@ -252,6 +261,7 @@ spec-delivery/
 ```bash
 python3 -B tests/test_delivery.py -v
 swiftc -typecheck skill/scripts/Approval.swift
+sh -n install.sh && bash -n install.sh && zsh -n install.sh
 ```
 
 真实验收流程（`tests/prepare_acceptance.sh`）、隔离安装演练、升级检查与回滚步骤见 [MAINTENANCE.md](MAINTENANCE.md)。

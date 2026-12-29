@@ -8,6 +8,7 @@ import uuid
 from pathlib import Path
 from xml.etree import ElementTree
 
+import check
 from native import need, sha, signature
 from state import (
     atomic,
@@ -23,7 +24,7 @@ from state import (
 )
 
 
-def requirements(plan, tasks):
+def requirements(plan, tasks, task_scenarios=None):
     # 规划时只解析验证条件。任意命令都必须由执行者在 test -- 后再次明确给出。
     lines = plan.read_text().splitlines()
     expected = {}
@@ -59,8 +60,41 @@ def requirements(plan, tasks):
             )
             tests.append(rule)
         need(any(not test.get("static") for test in tests), f"{number} 缺少实际测试声明 - Verify: ...")
-        expected[number] = dict(scenarios=re.findall(r"\bAC-\d+\b", task["description"]), checks=tests)
+        if task_scenarios is not None and number in task_scenarios:
+            scenarios = list(task_scenarios[number])
+        else:
+            scenarios = check.extract_ac_refs(task["description"])
+        need(scenarios, f"{number} 缺少有效 AC 引用")
+        expected[number] = dict(scenarios=scenarios, checks=tests)
     return expected
+
+
+def normalize_report_file(raw_file):
+    if not raw_file or not isinstance(raw_file, str):
+        return None
+    root = Path.cwd().resolve()
+    p = Path(raw_file)
+    try:
+        resolved = (p if p.is_absolute() else root / p).resolve()
+        return resolved.relative_to(root).as_posix()
+    except (ValueError, OSError):
+        return None
+
+
+def normalize_arg_path(arg):
+    if not arg or not isinstance(arg, str) or arg.startswith("-"):
+        return None
+    return normalize_report_file(arg)
+
+
+def xml_cases(node, suite_file=None):
+    tag = node.tag.split("}", 1)[-1]
+    if tag == "testcase":
+        yield node, node.get("file") or suite_file
+        return
+    next_file = (node.get("file") or suite_file) if tag == "testsuite" else suite_file
+    for child in node:
+        yield from xml_cases(child, next_file)
 
 
 def count_report(path):
@@ -68,11 +102,20 @@ def count_report(path):
     if path.suffix == ".xml":
         need(b"<!DOCTYPE" not in data.upper(), "拒绝含 DTD 的测试报告")
         root = ElementTree.fromstring(data)
-        cases = root.findall(".//{*}testcase")
+        entries = list(xml_cases(root))
+        cases = [c for c, _ in entries]
         skipped = sum(c.find("{*}skipped") is not None for c in cases)
         errors = sum(c.find("{*}error") is not None for c in cases)
         failures = sum(c.find("{*}failure") is not None for c in cases)
-        names = {c.get("classname", "") for c in cases if c.find("{*}skipped") is None}
+        passed_entries = [
+            (c, f)
+            for c, f in entries
+            if c.find("{*}skipped") is None
+            and c.find("{*}failure") is None
+            and c.find("{*}error") is None
+        ]
+        names = {c.get("classname", "") for c, _ in passed_entries if c.get("classname", "")}
+        files = {nf for _, f in passed_entries if (nf := normalize_report_file(f))}
         summary = root.get("tests")
     elif path.suffix == ".json":
         result = json.loads(data)
@@ -89,7 +132,9 @@ def count_report(path):
             ),
             "未知 Jest 结果",
         )
-        names = {s["name"] for s in suites if any(c["status"] == "passed" for c in s["assertionResults"])}
+        passing_suites = [s for s in suites if any(c["status"] == "passed" for c in s["assertionResults"])]
+        names = {s["name"] for s in passing_suites}
+        files = {nf for s in passing_suites if (nf := normalize_report_file(s.get("name")))}
         summary = result.get("numTotalTests")
     else:
         raise ValueError("只支持 JUnit XML 或 Jest JSON")
@@ -101,10 +146,239 @@ def count_report(path):
         errors=errors,
         passed=len(cases) - skipped - failures - errors,
         classes=sorted(names),
+        files=sorted(files),
         summary=summary,
         mismatch=summary is not None and int(summary) != len(cases),
         digest=sha(data),
     )
+
+
+def _classify_node_stats(stats, runner="node"):
+    total = stats["tests"]
+    passed = stats.get("pass", 0)
+    failed = stats.get("fail", 0)
+    cancelled = stats.get("cancelled", 0)
+    if total == 0:
+        return dict(runner=runner, status="zero", total=0, passed=0)
+    if failed > 0 or cancelled > 0:
+        return dict(runner=runner, status="failed", total=total, passed=passed)
+    if "pass" in stats and passed == 0:
+        return dict(runner=runner, status="skipped", total=total, passed=0)
+    if "pass" in stats and "fail" in stats:
+        return dict(runner=runner, status="passed", total=total, passed=passed)
+    return None
+
+
+def _scan_node_blocks(text, prefixes=("ℹ", "#"), base_offset=0, runner="node"):
+    """按行扫描 Node --test 汇总块，遇到非指标行、前缀切换或键重复时封口为独立批次。"""
+    results = []
+    metric_re = re.compile(r"^([ℹ#])\s+(tests|suites|pass|fail|cancelled|skipped|todo|duration_ms)\s+([0-9.]+)\s*$")
+    cur_prefix = None
+    cur_stats = None
+    cur_start = None
+    cur_end = None
+
+    def flush():
+        nonlocal cur_prefix, cur_stats, cur_start, cur_end
+        if cur_stats is None:
+            return
+        if {"tests", "pass", "fail"} <= set(cur_stats):
+            item = _classify_node_stats(cur_stats, runner=runner)
+            if item is not None:
+                results.append((base_offset + cur_start, base_offset + cur_end, item))
+        elif cur_stats.get("tests") == 0:
+            results.append(
+                (base_offset + cur_start, base_offset + cur_end, dict(runner=runner, status="zero", total=0, passed=0))
+            )
+        cur_prefix = None
+        cur_stats = None
+        cur_start = None
+        cur_end = None
+
+    offset = 0
+    for raw_line in text.splitlines(keepends=True):
+        line = raw_line.rstrip("\n")
+        line_start = offset
+        line_end = offset + len(line)
+        offset += len(raw_line)
+        m = metric_re.match(line)
+        if not m or m.group(1) not in prefixes:
+            flush()
+            continue
+        prefix, key, val = m.group(1), m.group(2), m.group(3)
+        if cur_stats is not None and (prefix != cur_prefix or key == "tests" or key in cur_stats):
+            flush()
+        if cur_stats is None:
+            cur_prefix = prefix
+            cur_stats = {}
+            cur_start = line_start
+        cur_stats[key] = float(val) if key == "duration_ms" else int(val)
+        cur_end = line_end
+    flush()
+    return results
+
+
+def parse_runner_batches(output):
+    """按独立批次切分常见运行器测试汇总，绝不让后续通过批次覆盖前序零用例/跳过/失败批次。"""
+    clean = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", output).replace("\r\n", "\n")
+    found = []
+
+    def add_match(start, end, batch):
+        found.append((start, end, batch))
+
+    # 1. TAP 流分段：避免单次 node --test --test-reporter=tap 被同时计为 TAP 与 Node 两批。
+    tap_starts = [m.start() for m in re.finditer(r"(?m)^TAP version \d+", clean)]
+    tap_spans = []
+    for i, start in enumerate(tap_starts):
+        end = tap_starts[i + 1] if i + 1 < len(tap_starts) else len(clean)
+        seg = clean[start:end]
+        tap_spans.append((start, end))
+        has_plan_zero = bool(re.search(r"(?m)^1\.\.0\s*$", seg))
+        has_not_ok = bool(re.search(r"(?m)^not ok\b", seg))
+        node_blocks = _scan_node_blocks(seg, prefixes=("#",), base_offset=start, runner="node-tap")
+        if node_blocks:
+            for bs, be, b in node_blocks:
+                if has_plan_zero and b["status"] != "zero":
+                    b = dict(b, status="zero", passed=0)
+                elif has_not_ok and b["status"] not in ("zero", "failed"):
+                    b = dict(b, status="failed")
+                add_match(bs, be, b)
+            # 同一 TAP 段内若还串联了 spec 汇总块（ℹ），继续单独提取。
+            for bs, be, b in _scan_node_blocks(seg, prefixes=("ℹ",), base_offset=start, runner="node"):
+                add_match(bs, be, b)
+        else:
+            if has_plan_zero:
+                add_match(start, end, dict(runner="tap", status="zero", total=0, passed=0))
+            elif has_not_ok:
+                add_match(start, end, dict(runner="tap", status="failed", total=0, passed=0))
+            else:
+                ok_lines = re.findall(r"(?m)^ok\b.*$", seg)
+                if ok_lines:
+                    passed = sum(
+                        1 for line in ok_lines if not re.search(r"#\s*(?:SKIP|TODO)\b", line, re.I)
+                    )
+                    if passed == 0:
+                        add_match(start, end, dict(runner="tap", status="skipped", total=len(ok_lines), passed=0))
+                    else:
+                        add_match(start, end, dict(runner="tap", status="passed", total=len(ok_lines), passed=passed))
+
+    def in_spans(pos, spans):
+        return any(s <= pos < e for s, e in spans)
+
+    # 2. Node 默认 spec (ℹ) 与 TAP 外独立 # 汇总块。
+    for bs, be, b in _scan_node_blocks(clean, prefixes=("ℹ", "#"), base_offset=0, runner="node"):
+        if in_spans(bs, tap_spans):
+            continue
+        add_match(bs, be, b)
+
+    # 3. Python unittest 逐段汇总。
+    for m in re.finditer(
+        r"(?m)^Ran (\d+) tests? in [0-9.]+s\s*\n\s*(OK|FAILED)(?:\s*\(([^)]*)\))?", clean
+    ):
+        total = int(m.group(1))
+        state = m.group(2)
+        details = m.group(3) or ""
+        if total == 0:
+            batch = dict(runner="unittest", status="zero", total=0, passed=0)
+        elif state == "FAILED":
+            batch = dict(runner="unittest", status="failed", total=total, passed=0)
+        else:
+            ms = re.search(r"skipped=(\d+)", details)
+            skipped = int(ms.group(1)) if ms else 0
+            passed = total - skipped
+            if passed <= 0:
+                batch = dict(runner="unittest", status="skipped", total=total, passed=0)
+            else:
+                batch = dict(runner="unittest", status="passed", total=total, passed=passed)
+        add_match(m.start(), m.end(), batch)
+
+    # 4. Jest / Vitest 文本逐段汇总。
+    for m in re.finditer(r"(?m)^Tests:\s+(.+?)\b(\d+)\s+total\b.*$", clean):
+        parts, total = m.group(1), int(m.group(2))
+        if total == 0:
+            batch = dict(runner="jest", status="zero", total=0, passed=0)
+        else:
+            mf = re.search(r"(\d+)\s+failed\b", parts)
+            mp = re.search(r"(\d+)\s+passed\b", parts)
+            failed = int(mf.group(1)) if mf else 0
+            passed = int(mp.group(1)) if mp else 0
+            if failed > 0:
+                batch = dict(runner="jest", status="failed", total=total, passed=passed)
+            elif passed == 0:
+                batch = dict(runner="jest", status="skipped", total=total, passed=0)
+            else:
+                batch = dict(runner="jest", status="passed", total=total, passed=passed)
+        add_match(m.start(), m.end(), batch)
+
+    # 5. Pytest 逐段汇总。
+    for m in re.finditer(r"(?m)^=+\s*(.+?)\s+in\s+[0-9.]+s(?:\s+\([^)]+\))?\s*=+\s*$", clean):
+        summary = m.group(1)
+        if re.search(r"\bno tests ran\b", summary, re.I):
+            batch = dict(runner="pytest", status="zero", total=0, passed=0)
+        else:
+            mf = re.search(r"(\d+)\s+(?:failed|errors?)\b", summary, re.I)
+            mp = re.search(r"(\d+)\s+passed\b", summary, re.I)
+            ms = re.search(r"(\d+)\s+(?:skipped|xfailed|xpassed|deselected)\b", summary, re.I)
+            if mf and int(mf.group(1)) > 0:
+                batch = dict(runner="pytest", status="failed", total=0, passed=int(mp.group(1)) if mp else 0)
+            elif mp and int(mp.group(1)) > 0:
+                passed = int(mp.group(1))
+                skipped = int(ms.group(1)) if ms else 0
+                batch = dict(runner="pytest", status="passed", total=passed + skipped, passed=passed)
+            elif ms and int(ms.group(1)) > 0:
+                batch = dict(runner="pytest", status="skipped", total=int(ms.group(1)), passed=0)
+            else:
+                continue
+        add_match(m.start(), m.end(), batch)
+
+    # 去重重叠区间（优先保留具体批次）。
+    found.sort(key=lambda item: (item[0], -(item[1] - item[0])))
+    accepted = []
+    accepted_spans = []
+    for start, end, batch in found:
+        if any(not (end <= s or start >= e) for s, e in accepted_spans):
+            continue
+        accepted.append((start, end, batch))
+        accepted_spans.append((start, end))
+
+    # 6. 独立单行零用例兜底（仅扫描未落在已匹配区间内的文本）。
+    zero_re = re.compile(
+        r"(?im)^(?:(?:ℹ|#)\s*tests\s+0\b|Tests:\s+0 total|0 tests?\b|No tests (?:found|to run)|Ran 0 tests\b|collected 0 items\b)"
+    )
+    for m in zero_re.finditer(clean):
+        if any(s <= m.start() < e for s, e in accepted_spans):
+            continue
+        accepted.append((m.start(), m.end(), dict(runner="generic", status="zero", total=0, passed=0)))
+        accepted_spans.append((m.start(), m.end()))
+
+    accepted.sort(key=lambda item: item[0])
+    return [b for _, _, b in accepted]
+
+
+def summarize_batches(batches):
+    """汇总多个独立批次；任何零用例/失败/跳过批次均阻断；多个通过批次标人工复核不伪造总数。"""
+    if not batches:
+        return None
+    if any(b["status"] == "zero" for b in batches):
+        return dict(status="zero", batches=batches)
+    if any(b["status"] == "failed" for b in batches):
+        return dict(status="failed", batches=batches)
+    if any(b["status"] == "skipped" for b in batches):
+        return dict(status="skipped", batches=batches)
+    if len(batches) == 1:
+        b = batches[0]
+        return dict(status="passed", total=b["total"], passed=b["passed"], manual=False, batches=batches)
+    return dict(
+        status="multi_passed",
+        manual=True,
+        manualReason="多段测试汇总关系需人工复核",
+        batches=batches,
+    )
+
+
+def parse_runner_summary(output):
+    """兼容单入口调用：返回多批次综合结论。"""
+    return summarize_batches(parse_runner_batches(output))
 
 
 def reports(globs):
@@ -160,7 +434,11 @@ def run_test(s, args, argv):
     if row["after"] != start:
         row["issues"].append("测试输入发生变化")
     output = log.read_text(errors="replace")
-    row["summaries"] = re.findall(r"(?m)^.*(?:Tests run:|Tests:|# tests ).*$", output)[-30:]
+    row["summaries"] = re.findall(
+        r"(?m)^.*(?:Tests run:|Tests:|(?:ℹ|#)\s+tests |Ran \d+ tests?).*$", output
+    )[-30:]
+    batches = parse_runner_batches(output)
+    parsed = summarize_batches(batches)
     if args.report:
         fresh = [p for p, stat in reports(args.report).items() if before.get(p) != stat]
         if not fresh or not all(
@@ -175,6 +453,12 @@ def run_test(s, args, argv):
         row["count"] = sum(x["tests"] - x["skipped"] for x in row["reports"])
         if row["count"] == 0 or any(x["failed"] or x["errors"] for x in row["reports"]):
             row["issues"].append("明确零用例、全部跳过或失败")
+        if parsed and parsed["status"] == "zero":
+            row["issues"].append("明确零用例")
+        elif parsed and parsed["status"] == "skipped":
+            row["issues"].append("全部跳过或无通过用例")
+        elif parsed and parsed["status"] == "failed":
+            row["issues"].append("测试存在失败或取消")
         # Maven 日志常同时包含测试类和模块汇总，不把二者重复累加。
         summaries = [
             int(match)
@@ -184,16 +468,35 @@ def run_test(s, args, argv):
         row["manual"] = any(x["mismatch"] for x in row["reports"]) or (
             bool(summaries) and sum(summaries) != sum(x["tests"] for x in row["reports"])
         )
+        if batches:
+            row["batches"] = batches
     else:
-        row["manual"] = not args.static
         if not args.static:
             if not output.strip():
                 row["issues"].append("缺少可核对的输出")
-            if re.search(
-                r"(?im)^(?:# tests 0\b|Tests:\s+0 total|0 tests?\b|No tests (?:found|to run)|Ran 0 tests\b)",
-                output,
-            ):
+                row["manual"] = True
+            elif parsed is None:
+                row["manual"] = True
+            elif parsed["status"] == "zero":
+                row["manual"] = False
                 row["issues"].append("明确零用例")
+            elif parsed["status"] == "skipped":
+                row["manual"] = False
+                row["issues"].append("全部跳过或无通过用例")
+            elif parsed["status"] == "failed":
+                row["manual"] = False
+                row["issues"].append("测试存在失败或取消")
+            elif parsed["status"] == "multi_passed":
+                row["manual"] = True
+                row["manualReason"] = parsed["manualReason"]
+            else:
+                row["manual"] = False
+                row["count"] = parsed["passed"]
+                row["loggedCount"] = parsed["total"]
+            if batches:
+                row["batches"] = batches
+        else:
+            row["manual"] = False
     if args.red:
         need(proc.returncode != 0, "RED 必须实际失败")
     elif proc.returncode:
@@ -267,64 +570,78 @@ def package(s, task):
     return dict(snapshot=current, path=str(path), base=s["base"], taskStart=start, current=current)
 
 
-def command_covers(run_cmd, rule_cmd, rule, reported_classes, is_final):
-    """核对实际执行命令是否满足必验规则；final 阶段允许经报告类或位置目标证明的全量套件覆盖任务窄命令。"""
+def command_covers(run_cmd, rule_cmd, rule, reported_classes, reported_files, is_final):
+    """核对实际执行命令是否满足必验规则；final 阶段仅在报告中的类或文件可证明覆盖时才允许替代窄命令。"""
     if run_cmd == rule_cmd:
         return True
     if not is_final or rule.get("static", False):
         return False
-    if rule.get("classes"):
-        inline_flags = {"-c", "-e", "--eval", "/c"}
-        if (
-            run_cmd[:1] == rule_cmd[:1]
-            and not (inline_flags & set(run_cmd[1:]))
-            and set(rule["classes"]) <= reported_classes
-        ):
-            return True
-    if len(run_cmd) < len(rule_cmd) and rule_cmd[: len(run_cmd)] == run_cmd:
+    inline_flags = {"-c", "-e", "--eval", "/c"}
+    if inline_flags & set(run_cmd[1:]):
+        return False
+    if rule.get("classes") and run_cmd[:1] == rule_cmd[:1] and set(rule["classes"]) <= reported_classes:
+        return True
+    if reported_files and len(run_cmd) < len(rule_cmd) and rule_cmd[: len(run_cmd)] == run_cmd:
         extra = rule_cmd[len(run_cmd) :]
-        if all(not arg.startswith("-") for arg in extra):
+        targets = [normalize_arg_path(arg) for arg in extra]
+        if targets and all(t and t in reported_files for t in targets):
             return True
     return False
 
 
-def check_required(s, task, tests):
-    covered = {}
-    is_final = task == "final"
-    for number, entry in s["requirements"].items():
-        if task not in (number, "final"):
-            continue
-        for rule in entry["checks"]:
-            matches = []
-            for r in tests:
-                reported = {c for x in r["reports"] for c in x["classes"]}
-                if (
-                    command_covers(r["command"], rule["command"], rule, reported, is_final)
-                    and set(rule.get("reports", [])) <= set(r["patterns"])
-                    and r["static"] == rule.get("static", False)
-                    and ("timezone" not in rule or r["timezone"] == rule["timezone"])
-                    and set(rule.get("classes", [])) <= reported
-                ):
-                    matches.append(r)
-            need(matches, f"{number} 缺少指定命令、报告、测试类或时区的有效证据 {rule}")
-            for scene in entry["scenarios"]:
-                covered.setdefault(scene, []).append(matches[-1]["id"])
-    return covered
+def _check_artifact(path, expected_digest, kind_label, item_id, task_name, verify_files, issues, msg):
+    actual = None
+    try:
+        actual = file_hash(path)
+    except ValueError:
+        actual = "invalid"
+    if actual != expected_digest:
+        if verify_files:
+            raise ValueError(msg)
+        issues.append(
+            dict(
+                kind="missing" if actual is None else "corrupted",
+                artifact=kind_label,
+                id=item_id,
+                task=task_name,
+                message=msg,
+            )
+        )
 
 
-def verify(s, task):
-    """只强制核验当前快照上的必验规则与至少一条通过的实际测试，保留历史失败或临时命令日志而不阻塞流程。"""
+def evaluate(s, task, verify_files=False):
+    """共享的证据与审查评估逻辑；始终执行只读文件完整性核查，verify_files=True 时直接抛错。"""
     current = workspace(s, True)
+    is_final = task == "final"
     latest = {}
+    integrity_issues = []
     for r in s["evidence"]:
-        need(file_hash(artifact(s, r["id"], ".log")) == r["digest"], "测试日志缺失或已变化")
+        _check_artifact(
+            artifact(s, r["id"], ".log"),
+            r["digest"],
+            "log",
+            r["id"],
+            r["task"],
+            verify_files,
+            integrity_issues,
+            "测试日志缺失或已变化",
+        )
         for report in r["reports"]:
             copy = (
                 instance_dir(s)
                 / "evidence"
                 / (r["id"] + "-" + report["digest"] + Path(report["path"]).suffix)
             )
-            need(file_hash(copy) == report["digest"], "报告副本缺失或已变化")
+            _check_artifact(
+                copy,
+                report["digest"],
+                "report",
+                r["id"],
+                r["task"],
+                verify_files,
+                integrity_issues,
+                "报告副本缺失或已变化",
+            )
         if not r["red"]:
             key = signature(
                 [r["task"], r["command"], r["timezone"], sorted(set(r["patterns"])), r["static"]]
@@ -335,16 +652,121 @@ def verify(s, task):
         for r in latest.values()
         if r["task"] == task and r["inputs"] == current and not r["issues"] and r["exit"] == 0
     ]
-    need(any(not r["static"] for r in tests), "缺少当前快照的实际测试证据")
-    coverage = check_required(s, task, tests)
+    has_actual = any(not r["static"] for r in tests)
+    coverage = {}
+    missing_checks = []
+    expected_scenarios = set()
+    for number, entry in s["requirements"].items():
+        if task not in (number, "final"):
+            continue
+        expected_scenarios.update(entry["scenarios"])
+        for rule in entry["checks"]:
+            matches = []
+            for r in tests:
+                reported_classes = {c for x in r["reports"] for c in x["classes"]}
+                reported_files = {f for x in r["reports"] for f in x.get("files", [])}
+                if (
+                    command_covers(
+                        r["command"], rule["command"], rule, reported_classes, reported_files, is_final
+                    )
+                    and set(rule.get("reports", [])) <= set(r["patterns"])
+                    and r["static"] == rule.get("static", False)
+                    and ("timezone" not in rule or r["timezone"] == rule["timezone"])
+                    and set(rule.get("classes", [])) <= reported_classes
+                ):
+                    matches.append(r)
+            if matches:
+                chosen = matches[-1]["id"]
+                for scene in entry["scenarios"]:
+                    bucket = coverage.setdefault(scene, [])
+                    if chosen not in bucket:
+                        bucket.append(chosen)
+            else:
+                missing_checks.append((number, rule))
+    if is_final and s.get("scenarios"):
+        expected_scenarios = set(s["scenarios"])
+    missing_scenarios = sorted(expected_scenarios - set(coverage))
     for r in s["reviews"]:
         pkg = r["package"]
-        need(file_hash(artifact(s, pkg["id"], ".diff")) == pkg["digest"], "审查包被改写")
-        need(file_hash(artifact(s, r["id"], ".md")) == r["digest"], "审查记录缺失或已变化")
+        _check_artifact(
+            artifact(s, pkg["id"], ".diff"),
+            pkg["digest"],
+            "package",
+            pkg["id"],
+            r["task"],
+            verify_files,
+            integrity_issues,
+            "审查包被改写",
+        )
+        _check_artifact(
+            artifact(s, r["id"], ".md"),
+            r["digest"],
+            "review",
+            r["id"],
+            r["task"],
+            verify_files,
+            integrity_issues,
+            "审查记录缺失或已变化",
+        )
     reviews = [r for r in s["reviews"] if r["task"] == task and r["inputs"] == current]
-    need(reviews, "缺少对应快照的审查记录")
-    need(s["mode"] != "sdd" or reviews[-1]["kind"] == "independent", "本项需独立审查")
-    return dict(tests=tests, review=reviews[-1], coverage=coverage)
+    review_ok = bool(reviews) and (s["mode"] != "sdd" or reviews[-1]["kind"] == "independent")
+    if integrity_issues:
+        ev_state = "corrupted"
+    elif not has_actual or missing_checks or not expected_scenarios or missing_scenarios:
+        has_stale = any(
+            not r["red"] and not r["issues"] and r["exit"] == 0 and r["task"] == task and r["inputs"] != current
+            for r in s["evidence"]
+        )
+        ev_state = "stale" if has_stale else "unexecuted"
+    elif not review_ok:
+        ev_state = "review_needed"
+    else:
+        ev_state = "ready"
+    return dict(
+        inputs=current,
+        tests=tests,
+        hasActualTest=has_actual,
+        missingChecks=missing_checks,
+        expectedScenarios=sorted(expected_scenarios),
+        missingScenarios=missing_scenarios,
+        coverage=coverage,
+        reviews=reviews,
+        reviewOk=review_ok,
+        integrityIssues=integrity_issues,
+        state=ev_state,
+    )
+
+
+def status(s, task):
+    return evaluate(s, task, verify_files=False)
+
+
+def check_required(s, task, tests):
+    ev = evaluate(s, task, verify_files=False)
+    if ev["missingChecks"]:
+        number, rule = ev["missingChecks"][0]
+        raise ValueError(f"{number} 缺少指定命令、报告、测试类或时区的有效证据 {rule}")
+    need(
+        ev["expectedScenarios"] and not ev["missingScenarios"],
+        f"场景覆盖不完整，缺少 {ev['missingScenarios']}",
+    )
+    return ev["coverage"]
+
+
+def verify(s, task):
+    """只强制核验当前快照上的必验规则、完整场景覆盖与至少一条通过的实际测试，保留历史失败或临时命令日志而不阻塞流程。"""
+    ev = evaluate(s, task, verify_files=True)
+    need(ev["hasActualTest"], "缺少当前快照的实际测试证据")
+    if ev["missingChecks"]:
+        number, rule = ev["missingChecks"][0]
+        raise ValueError(f"{number} 缺少指定命令、报告、测试类或时区的有效证据 {rule}")
+    need(
+        ev["expectedScenarios"] and not ev["missingScenarios"],
+        f"场景覆盖不完整，缺少 {ev['missingScenarios']}",
+    )
+    need(ev["reviews"], "缺少对应快照的审查记录")
+    need(ev["reviewOk"], "本项需独立审查")
+    return dict(tests=ev["tests"], review=ev["reviews"][-1], coverage=ev["coverage"])
 
 
 def manual(s, final_tests=None):
@@ -361,7 +783,7 @@ def manual(s, final_tests=None):
             command=r["command"],
             timezone=r["timezone"],
             task=r["task"],
-            reason="用例数未自动识别" if not r["reports"] else "报告汇总与明细不符",
+            reason=r.get("manualReason") or ("用例数未自动识别" if not r["reports"] else "报告汇总与明细不符"),
             log=str(artifact(s, r["id"], ".log")),
         )
         for r in candidates

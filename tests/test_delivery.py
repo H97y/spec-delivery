@@ -435,6 +435,9 @@ class Delivery(unittest.TestCase):
         )
         self.execute(sys.executable, "-I", "-B", "-c", runner, str(self.sd.parent), ok=False)
         self.assertFalse(self.directory.exists())
+        unarg = json.loads(self.execute(sys.executable, "-I", self.sd, "next"))
+        self.assertEqual(unarg["stage"], "ARCHIVING")
+        self.assertEqual(unarg["next"], f"SD archive {NAME}")
         self.assertEqual(self.call("archive")["stage"], "ARCHIVED")
         self.call("archive", ok=False)
 
@@ -649,7 +652,12 @@ class Delivery(unittest.TestCase):
         self.call("revise", "A", ok=False)
 
         # Item 7b: 变更出现规划漂移时，只读 SD read --change 仍可正常读取技能正文。
+        # 同时验证 P2-1：SD_SESSION 与 ANTIGRAVITY_CONVERSATION_ID 同值不同源不得冒充持有人。
         self.env["SD_SESSION"] = "agy-conv-secret-01"
+        self.assertFalse(self.call("next")["owned"])
+        self.call("revise", "A", ok=False)
+        self.env.pop("SD_SESSION", None)
+        self.env["ANTIGRAVITY_CONVERSATION_ID"] = "agy-conv-secret-01"
         self.decide(a)
         put(self.home / ".agents/skills/openspec/SKILL.md", "---\nname: openspec\n---\n只读参考正文")
         put(self.directory / "design.md", "## Decisions\n\n临时漂移改动。\n")
@@ -748,13 +756,16 @@ class Delivery(unittest.TestCase):
         self.assertNotIn("+第一行", task_section2)
         self.call("done", "1.2")
 
-        # Final: 只跑全量套件 full_cmd（覆盖 narrow_cmd）与逆序报告命令，无需重跑早期失败/临时命令。
+        # Final: 无报告的 full_cmd 不得盲目覆盖任务窄命令；补跑 narrow_cmd 与逆序报告命令后放行。
         self.call("test", "final", "--", *full_cmd)
         self.call("test", "final", "--report", "target/b.xml", "--report", "target/a.xml", "--", *rep_cmd)
         self.call("review", "final", "--kind", "self", "--file", "target/review.md")
         prev = self.call("preview")
         self.assertTrue(Path(prev["copy"]).resolve().is_relative_to(self.repo))
         put(Path(prev["copy"]) / "openspec/specs/notice/spec.md", MAIN)
+        self.call("request", "B", ok=False)
+        self.call("test", "final", "--", *narrow_cmd)
+        self.call("review", "final", "--kind", "self", "--file", "target/review.md")
         b = self.call("request", "B")
         self.assertEqual(b["gate"], "B")
 
@@ -930,6 +941,1083 @@ class Delivery(unittest.TestCase):
             json.dumps(dict(request=wt_b, decision="revoked", time="2000-01-01T00:00:00Z", note="")),
         )
         self.execute(sys.executable, "-I", self.sd, "audit", ok=False)
+
+    def _plan_change(self, change_id, artifacts, *new_args):
+        data = self.execute(sys.executable, "-I", self.sd, "new", change_id, *new_args)
+        json.loads(data)
+        remaining = dict(artifacts)
+        change_dir = self.repo / "openspec/changes" / change_id
+        while remaining:
+            info = json.loads(self.execute(sys.executable, "-I", self.sd, "plan", change_id))
+            paths = [p for p in list(remaining) if p.split(".")[0].split("/")[0] == info["artifactId"]]
+            self.assertTrue(paths)
+            for path in paths:
+                put(change_dir / path, remaining.pop(path))
+
+    def _call_change(self, change_id, action, *args, ok=True):
+        data = self.execute(sys.executable, "-I", self.sd, action, change_id, *args, ok=ok)
+        return json.loads(data) if ok else data
+
+    def test_review_p1_final_coverage_and_node_zero(self):
+        """回归 #1 与 #7：final 无文件证明不得覆盖窄命令；明确零用例/全部跳过直接阻断。"""
+        if not shutil.which("node"):
+            self.skipTest("node unavailable")
+        put(
+            self.repo / "checks/notice.mjs",
+            'import test from "node:test";\n'
+            'import assert from "node:assert";\n'
+            'import fs from "node:fs";\n'
+            'test("NOTICE", () => { assert.equal(fs.readFileSync("page.txt","utf8").trim(), "显示通知"); });\n',
+        )
+        put(
+            self.repo / "unrelated.test.mjs",
+            'import test from "node:test";\ntest("UNRELATED", () => {});\n',
+        )
+        put(
+            self.repo / "skip.test.mjs",
+            'import test from "node:test";\ntest.skip("SKIPPED", () => {});\n',
+        )
+        self.git("add", "checks", "unrelated.test.mjs", "skip.test.mjs")
+        self.git("commit", "-qm", "添加 Node 测试样例")
+        junit_target = "target/junit.xml"
+        narrow_cmd = [
+            "node",
+            "--test",
+            "--test-reporter=junit",
+            f"--test-reporter-destination={junit_target}",
+            "checks/notice.mjs",
+        ]
+        wide_cmd = [
+            "node",
+            "--test",
+            "--test-reporter=junit",
+            f"--test-reporter-destination={junit_target}",
+        ]
+        arts = dict(
+            ARTIFACTS,
+            **{
+                "tasks.md": "# Tasks\n\n## Global Constraints\n\n"
+                "- AC-01 | notice | 显示消息 | 首页提醒\n\n"
+                "## 1. 提醒\n\n### Task 1.1: 验证提示\n\n"
+                "- [ ] 1.1 AC-01显示通知，运行测试验证。\n"
+                + f"- Verify: {json.dumps({'command': narrow_cmd, 'reports': [junit_target]})}\n"
+            },
+        )
+        self._plan_change(NAME, arts, "--target", "page.txt")
+        self.decide(self.call("request", "A"))
+        put(self.repo / "page.txt", "显示通知")
+
+        # #7: 空目录运行真实 node --test（默认文本与 TAP）及全部跳过均直接报错阻断。
+        empty_dir = self.repo / "target/empty-tests"
+        empty_dir.mkdir(parents=True, exist_ok=True)
+        for cmd in (
+            ["node", "--test", "skip.test.mjs"],
+            ["node", "--test", "--test-reporter=tap", "skip.test.mjs"],
+        ):
+            self.call("test", "1.1", "--", *cmd, ok=False)
+        # 实际运行空目录 node --test（默认 spec 产出 ℹ tests 0；TAP 产出 # tests 0）
+        for reporter in ((), ("--test-reporter=tap",)):
+            args_list = ["node", "--test", *reporter]
+            empty_err = self.call(
+                "test",
+                "1.1",
+                "--",
+                sys.executable,
+                "-c",
+                f"import subprocess,sys;r=subprocess.run({args_list!r},cwd={str(empty_dir)!r});sys.exit(r.returncode)",
+                ok=False,
+            )
+            self.assertIn("明确零用例", empty_err)
+        # 真实通过的 node --test 无需人工复核
+        node_ok = self.call("test", "1.1", "--", "node", "--test", "unrelated.test.mjs")
+        self.assertFalse(node_ok["manual"])
+        self.assertEqual(node_ok["count"], 1)
+
+        # 任务 1.1 正常通过指定文件并完成。
+        self.call("test", "1.1", "--report", junit_target, "--", *narrow_cmd)
+        self.review("1.1")
+        self.call("done", "1.1")
+
+        # #1 反例：破坏实现使 checks/notice.mjs 失败，final 去掉末尾文件名只跑到 unrelated.test.mjs，必须阻断 B。
+        put(self.repo / "page.txt", "已损坏")
+        self.call("test", "final", "--report", junit_target, "--", *wide_cmd)
+        self.review("final")
+        prev = self.call("preview")
+        put(Path(prev["copy"]) / "openspec/specs/notice/spec.md", MAIN)
+        self.assertIn("缺少指定命令", self.call("request", "B", ok=False))
+        # #9b: SD next 不应误导进入 preview/request B，而应要求补测（P2-4 紧凑接口）。
+        nxt = self.call("next")
+        self.assertTrue(nxt["next"].startswith(f"SD test {NAME} final"))
+        self.assertGreater(nxt["evidence"]["missingCount"], 0)
+        self.assertIn("nextCheck", nxt)
+
+        # #1 正例：再验证宽命令在报告确实包含目标文件（checks/notice.test.mjs）时可以覆盖窄命令。
+        put(self.repo / "page.txt", "显示通知")
+        self.call("test", "final", "--report", junit_target, "--", *narrow_cmd)
+        self.review("final")
+        prev2 = self.call("preview")
+        put(Path(prev2["copy"]) / "openspec/specs/notice/spec.md", MAIN)
+        b = self.call("request", "B")
+        self.assertIn("AC-01", json.loads(
+            (self.store / "approvals" / b["project"] / b["instance"] / "snapshots" / (b["request"] + ".json")).read_text()
+        )["coverage"])
+
+        # 独立验证 wide_cmd 通过 JUnit file 属性覆盖 checks/notice.test.mjs 的正例函数。
+        put(
+            self.repo / "checks/notice.test.mjs",
+            'import test from "node:test";\n'
+            'import assert from "node:assert";\n'
+            'import fs from "node:fs";\n'
+            'test("NOTICE_AUTO", () => { assert.equal(fs.readFileSync("page.txt","utf8").trim(), "显示通知"); });\n',
+        )
+        wide_junit = self.repo / "target/wide-junit.xml"
+        subprocess.run(
+            [
+                "node",
+                "--test",
+                "--test-reporter=junit",
+                f"--test-reporter-destination={wide_junit}",
+            ],
+            cwd=self.repo,
+            check=True,
+        )
+        sys.path.insert(0, str(self.sd.parent))
+        import evidence
+        orig_cwd = os.getcwd()
+        try:
+            os.chdir(self.repo)
+            rep = evidence.count_report(wide_junit)
+        finally:
+            os.chdir(orig_cwd)
+        self.assertIn("checks/notice.test.mjs", rep["files"])
+        self.assertNotIn("checks/notice.mjs", rep["files"])
+        auto_rule = {"command": wide_cmd + ["checks/notice.test.mjs"], "reports": [junit_target]}
+        orig_cwd = os.getcwd()
+        try:
+            os.chdir(self.repo)
+            self.assertTrue(
+                evidence.command_covers(wide_cmd, auto_rule["command"], auto_rule, set(), set(rep["files"]), True)
+            )
+            self.assertFalse(
+                evidence.command_covers(wide_cmd, narrow_cmd, {"command": narrow_cmd, "reports": [junit_target]}, set(), set(rep["files"]), True)
+            )
+        finally:
+            os.chdir(orig_cwd)
+
+    def test_review_p1_audit_missing_spec_and_staged_receipt(self):
+        """回归 #2：归档收据存在时，缺失主规格、仅暂存归档目录均必须被审计检出；后续合法更新放行。"""
+        base_commit = self.git("rev-parse", "HEAD")
+        self.begin()
+        b = self.verify()
+        self.decide(b)
+        self.call("archive")
+
+        # 仅暂存归档目录、不暂存新增主规格 -> audit --staged 失败。
+        arch_dir = next((self.repo / "openspec/changes/archive").glob(f"*-{NAME}"))
+        self.git("add", str(arch_dir.relative_to(self.repo)))
+        self.execute(sys.executable, self.sd, "audit", "--staged", ok=False)
+        # 同时暂存主规格 -> 通过。
+        self.git("add", "openspec/specs/notice/spec.md")
+        self.execute(sys.executable, self.sd, "audit", "--staged")
+        self.git("restore", "--staged", "openspec")
+
+        # 普通业务文件暂存不触及归档 -> 零误报通过。
+        put(self.repo / "notes.md", "普通业务说明")
+        self.git("add", "notes.md")
+        self.execute(sys.executable, self.sd, "audit", "--staged")
+        self.git("restore", "--staged", "notes.md")
+
+        # 将未跟踪的新增主规格移出仓库，保留全部归档文件 -> 三种审计均必须失败。
+        spec_path = self.repo / "openspec/specs/notice/spec.md"
+        backup = self.base / "moved-notice-spec.md"
+        spec_path.rename(backup)
+        for extra in ((), ("--change", NAME), ("--since", base_commit)):
+            self.execute(sys.executable, self.sd, "audit", *extra, ok=False)
+        backup.rename(spec_path)
+        self.execute(sys.executable, self.sd, "audit", "--change", NAME)
+
+        # 提交第一笔归档后，再用第二笔已批准变更合法更新同一主规格，所有审计均通过。
+        self.git("add", "openspec", "page.txt")
+        self.git("commit", "-qm", "归档第一笔 notice")
+        second = "update-notice"
+        mod_delta = (
+            "## MODIFIED Requirements\n\n### Requirement: 显示消息\n\n系统 SHALL 展示最新通知。\n\n"
+            "#### Scenario: 首页提醒\n- **WHEN** 用户访问首页\n- **THEN** 显示最新通知\n"
+        )
+        second_arts = dict(
+            ARTIFACTS,
+            **{
+                "proposal.md": "## Why\n\n更新消息文案。\n\n## What Changes\n\n- 更新消息\n\n"
+                "## Capabilities\n\n### Modified Capabilities\n- `notice`: 更新文案\n\n## Impact\n\n仅改提示。\n",
+                "specs/notice/spec.md": mod_delta,
+            },
+        )
+        self._plan_change(second, second_arts, "--target", "page.txt")
+        self.decide(self._call_change(second, "request", "A"))
+        put(self.repo / "page.txt", "显示通知")
+        for num in ("1.1", "final"):
+            self._call_change(second, "test", num, "--", *PASS)
+            pkg = self._call_change(second, "package")
+            put(self.repo / "target/review2.md", "第二笔审查通过")
+            self._call_change(
+                second, "review", num, "--kind", "self", "--file", "target/review2.md", "--snapshot", pkg["snapshot"]
+            )
+            if num == "1.1":
+                self._call_change(second, "done", num)
+        prev2 = self._call_change(second, "preview")
+        merged2 = MAIN.split("## Requirements\n", 1)[0] + mod_delta.replace("MODIFIED ", "")
+        put(Path(prev2["copy"]) / "openspec/specs/notice/spec.md", merged2)
+        b2 = self._call_change(second, "request", "B")
+        self.decide(b2)
+        self._call_change(second, "archive")
+
+        self.execute(sys.executable, self.sd, "audit")
+        self.execute(sys.executable, self.sd, "audit", "--change", NAME)
+        self.execute(sys.executable, self.sd, "audit", "--change", second)
+        self.git("add", "openspec")
+        self.execute(sys.executable, self.sd, "audit", "--staged")
+        self.git("commit", "-qm", "归档第二笔 notice")
+        self.execute(sys.executable, self.sd, "audit", "--since", base_commit)
+
+    def test_review_p1_parallel_changes_and_archiving_discovery(self):
+        """回归 #3：写前全仓预检、并行变更可审计基线刷新、无参数发现 ARCHIVING 事务。"""
+        # 先创建无关草稿（无增量）。
+        other = "unrelated-feature"
+        self._call_change(other, "new", "--target", "page.txt")
+
+        # 另一变更完成 A、实现、B 后尝试归档 -> 应在首次写入前被预检阻断，状态不进入 ARCHIVING。
+        self.begin("--target", "page.txt")
+        b = self.verify()
+        self.decide(b)
+        err = self.call("archive", ok=False)
+        self.assertIn("归档前全仓严格校验未通过", err)
+        self.assertIn(other, err)
+        self.assertFalse((self.repo / "openspec/specs/notice/spec.md").exists())
+        self.assertTrue(self.directory.is_dir())
+        self.assertEqual(self.call("next")["stage"], "ACCEPTED")
+
+        # 补齐无关草稿使其自身合法（仍保持 DRAFT），再修订 B 后完成 notice 归档。
+        draft_dir = self.repo / "openspec/changes" / other
+        put(
+            draft_dir / "specs/other/spec.md",
+            "## ADDED Requirements\n\n### Requirement: 其他功能\n\n系统 SHALL 支持其他功能。\n\n"
+            "#### Scenario: 默认\n- **WHEN** 触发\n- **THEN** 完成\n",
+        )
+        self.call("revise", "B")
+        self.call("test", "final", "--", *PASS)
+        self.review("final")
+        prev_ok = self.call("preview")
+        put(Path(prev_ok["copy"]) / "openspec/specs/notice/spec.md", MAIN)
+        b_ok = self.call("request", "B")
+        self.decide(b_ok)
+
+        # 真实模拟归档移动目录后在 --all 校验中断：此时处于真实 ARCHIVING 状态。
+        runner = (
+            'import sys;sys.path.insert(0,sys.argv[1]);import sd,archive;sys.argv=["sd.py","archive","'
+            + NAME
+            + '"];orig=archive.run;archive.run=lambda *a,**k:sys.exit(9) if "--all" in a else orig(*a,**k);sd.main()'
+        )
+        self.execute(sys.executable, "-I", "-B", "-c", runner, str(self.sd.parent), ok=False)
+        self.assertFalse(self.directory.exists())
+        unarg = json.loads(self.execute(sys.executable, "-I", self.sd, "next"))
+        self.assertEqual(unarg["archiving"], [NAME])
+        self.assertEqual(unarg["next"], f"SD archive {NAME}")
+        self.assertEqual(self.call("archive")["stage"], "ARCHIVED")
+
+        # 并行草稿查询 next 应识别 refreshable=True 并提示 --refresh-baseline。
+        blocked = self._call_change(other, "next")
+        self.assertTrue(blocked["blocked"])
+        self.assertTrue(blocked["refreshable"])
+        self.assertIn(NAME, blocked["approvedSources"])
+        self.assertEqual(blocked["next"], f"SD revise {other} A --refresh-baseline")
+        self._call_change(other, "revise", "A", "--refresh-baseline")
+        self.assertEqual(self._call_change(other, "next")["stage"], "DRAFT")
+
+        # 手工未批准改动主规格时，--refresh-baseline 必须拒绝。
+        spec_file = self.repo / "openspec/specs/notice/spec.md"
+        good_spec = spec_file.read_text()
+        put(spec_file, good_spec + "\n手动篡改\n")
+        self._call_change(other, "revise", "A", "--refresh-baseline", ok=False)
+        put(spec_file, good_spec)
+
+    def test_review_p1_session_precedence_and_event_redaction(self):
+        """回归 #4：客户端会话变量优先于 SD_SESSION，多客户端冲突报错，对外事件脱敏不含完整 owner。"""
+        self.env["SD_SESSION"] = "inherited-wrapper"
+        self.env["CODEX_THREAD_ID"] = "thread-secret-alpha-01"
+        created = self.call("new", "--target", "page.txt")
+        self.assertEqual(created["client"], "codex")
+        self.assertTrue(created["owned"])
+        self.assertNotIn("thread-secret-alpha-01", json.dumps(created, ensure_ascii=False))
+
+        # 切换 CODEX_THREAD_ID（保持继承 SD_SESSION 不变）-> 第二线程不得被视为拥有执行权。
+        self.env["CODEX_THREAD_ID"] = "thread-secret-beta-02"
+        second = self.call("next")
+        self.assertFalse(second["owned"])
+        self.call("plan", ok=False)
+
+        # 同时设置多个客户端会话变量 -> 明确冲突诊断。
+        self.env["CLAUDE_SESSION_ID"] = "claude-conflict-03"
+        conflict_err = self.call("next", ok=False)
+        self.assertIn("会话变量冲突", conflict_err)
+        self.env.pop("CLAUDE_SESSION_ID", None)
+
+        # 正常 release / claim 后由第三旁观会话查询 next，完整 JSON 中不得泄露任何原始持有人 ID。
+        self.env["CODEX_THREAD_ID"] = "thread-secret-alpha-01"
+        self.call("release")
+        self.env["CODEX_THREAD_ID"] = "thread-secret-beta-02"
+        claim_res = self.call("claim")
+        self.assertNotIn("thread-secret-beta-02", json.dumps(claim_res, ensure_ascii=False))
+        self.env["CODEX_THREAD_ID"] = "thread-observer-gamma-03"
+        obs = self.call("next")
+        dumped = json.dumps(obs, ensure_ascii=False)
+        for secret in ("thread-secret-alpha-01", "thread-secret-beta-02", "inherited-wrapper"):
+            self.assertNotIn(secret, dumped)
+        self.assertNotIn("owner", obs.get("last") or {})
+
+    def test_review_p1_installer_dry_run_and_isolated_grilling_update(self):
+        """回归 #5：交互预览选择 6 不写入项目；单独 --update-grilling 只写私有副本及备份。"""
+        import pty
+        import select
+        import time
+
+        # #5a: 在伪终端运行 ./install.sh --dry-run --offline，选择 6 并输入临时项目。
+        target_proj = self.base / "dry-run-project"
+        target_proj.mkdir()
+        master, slave = pty.openpty()
+        proc = subprocess.Popen(
+            [str(SOURCE / "install.sh"), "--dry-run", "--offline"],
+            stdin=slave,
+            stdout=slave,
+            stderr=slave,
+            env=self.env,
+            close_fds=True,
+        )
+        os.close(slave)
+        output = b""
+        sent_choice = False
+        sent_path = False
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            r, _, _ = select.select([master], [], [], 0.2)
+            if r:
+                try:
+                    chunk = os.read(master, 4096)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                output += chunk
+                text = output.decode("utf-8", errors="replace")
+                if not sent_choice and "输入编号" in text:
+                    os.write(master, b"6\n")
+                    sent_choice = True
+                elif sent_choice and not sent_path and "目标项目路径" in text:
+                    os.write(master, (str(target_proj) + "\n").encode())
+                    sent_path = True
+            elif proc.poll() is not None:
+                break
+        os.close(master)
+        proc.wait(timeout=10)
+        self.assertEqual(proc.returncode, 0, output.decode("utf-8", errors="replace"))
+        self.assertEqual(list(target_proj.iterdir()), [])
+        self.assertFalse((target_proj / ".agents").exists())
+        self.assertFalse((target_proj / ".claude").exists())
+
+        # #5b: 空 HOME 中仅运行 --update-grilling（替代 fetch_grill），只写私有副本与备份。
+        g_home = self.base / "grilling-only-home"
+        g_home.mkdir()
+        sample_grill = "---\nname: grilling\ndescription: sample\n---\n" + ("访谈正文 " * 30) + "\n"
+        script = (
+            "import sys; sys.path.insert(0, sys.argv[1]); import manage; "
+            f"manage.fetch_grill = lambda: {sample_grill.encode()!r}; "
+            'sys.argv = ["manage.py", "--update-grilling"]; manage.main()'
+        )
+        g_env = {**self.env, "HOME": str(g_home)}
+        g_env.pop("CLAUDE_CONFIG_DIR", None)
+        g_env.pop("CODEX_HOME", None)
+        g_proc = subprocess.run(
+            [sys.executable, "-B", "-c", script, str(SOURCE)],
+            env=g_env,
+            text=True,
+            capture_output=True,
+            timeout=60,
+        )
+        self.assertEqual(g_proc.returncode, 0, g_proc.stdout + g_proc.stderr)
+        self.assertTrue((g_home / ".local/share/spec-delivery/grilling/SKILL.md").is_file())
+        self.assertFalse((g_home / ".agents").exists())
+        self.assertFalse((g_home / ".claude").exists())
+        self.assertFalse((g_home / ".codex").exists())
+        self.assertFalse((g_home / ".local/state/spec-delivery/clients.json").exists())
+
+    def test_review_p2_chinese_ac_mount_read_revise_grilling_and_zsh(self):
+        """回归 #6, #8, #9a, #10, #11, #12。"""
+        # #11: 不兼容的 grilling/SKILL.md 与悬空软链不阻断 doctor 和 new，显式 read grilling 报原始诊断。
+        bad_grill = self.home / ".agents/skills/grilling/SKILL.md"
+        put(bad_grill, "缺少 frontmatter 的正文")
+        doc = json.loads(self.execute(sys.executable, "-I", self.sd, "doctor"))
+        self.assertFalse(doc["grilling"])
+        self.assertEqual(doc["grillingStatus"], "format_error")
+        self.assertIn("grillingWarning", doc)
+        read_grill_err = self.execute(sys.executable, "-I", self.sd, "read", "grilling", ok=False)
+        self.assertIn("技能名或格式不匹配", read_grill_err)
+        bad_grill.unlink()
+
+        # #6: 中文紧邻与中文标点多编号 AC 解析一致，A/B 均完整覆盖全部场景。
+        multi_spec = (
+            "## ADDED Requirements\n\n### Requirement: 显示消息\n\n系统 SHALL 展示通知。\n\n"
+            "#### Scenario: 首页提醒\n- **WHEN** 用户访问首页\n- **THEN** 显示通知\n\n"
+            "#### Scenario: 空消息\n- **WHEN** 无新通知\n- **THEN** 不显示红点\n\n"
+            "#### Scenario: 错误提示\n- **WHEN** 加载失败\n- **THEN** 显示重试\n"
+        )
+        multi_arts = dict(
+            ARTIFACTS,
+            **{
+                "specs/notice/spec.md": multi_spec,
+                "tasks.md": "# Tasks\n\n## Global Constraints\n\n"
+                "- AC-01 | notice | 显示消息 | 首页提醒\n"
+                "- AC-02 | notice | 显示消息 | 空消息\n"
+                "- AC-03 | notice | 显示消息 | 错误提示\n\n"
+                "## 1. 提醒\n\n### Task 1.1: 中文 AC 解析\n\n"
+                "- [ ] 1.1 AC-01显示通知、AC-02：空态（AC-03）。\n"
+                + f"- Verify: {json.dumps({'command': PASS})}\n",
+            },
+        )
+        self._plan_change(NAME, multi_arts, "--target", "page.txt")
+        a = self.call("request", "A")
+        snap_a = json.loads(
+            (self.store / "approvals" / a["project"] / a["instance"] / "snapshots" / (a["request"] + ".json")).read_text()
+        )
+        self.assertEqual(snap_a["requirements"]["1.1"]["scenarios"], ["AC-01", "AC-02", "AC-03"])
+        self.decide(a)
+
+        # #9a: 批准 A 后 SD read --change 应与 SD next 实时一致显示 IMPLEMENTING；漂移后明示未核实但仍可读。
+        put(self.home / ".agents/skills/openspec/SKILL.md", "---\nname: openspec\n---\n方法正文")
+        self.assertEqual(self.call("next")["stage"], "IMPLEMENTING")
+        read_live = self.execute(sys.executable, "-I", self.sd, "read", "openspec", "--change", NAME)
+        self.assertIn("当前阶段 IMPLEMENTING", read_live)
+        orig_design = (self.directory / "design.md").read_text()
+        put(self.directory / "design.md", orig_design + "\n漂移\n")
+        read_drift = self.execute(sys.executable, "-I", self.sd, "read", "openspec", "--change", NAME)
+        self.assertIn("未核实", read_drift)
+        self.assertIn("方法正文", read_drift)
+        put(self.directory / "design.md", orig_design)
+
+        # 完成任务与最终验证，进入待审 B。
+        put(self.repo / "page.txt", "显示通知")
+        for num in ("1.1", "final"):
+            self.call("test", num, "--", *PASS)
+            self.review(num)
+            if num == "1.1":
+                self.call("done", num)
+        prev = self.call("preview")
+        put(
+            Path(prev["copy"]) / "openspec/specs/notice/spec.md",
+            MAIN.split("## Requirements\n", 1)[0] + multi_spec.replace("ADDED ", ""),
+        )
+        b = self.call("request", "B")
+        snap_b = json.loads(
+            (self.store / "approvals" / b["project"] / b["instance"] / "snapshots" / (b["request"] + ".json")).read_text()
+        )
+        self.assertEqual(set(snap_b["coverage"]), {"AC-01", "AC-02", "AC-03"})
+
+        # #10: revise B 携带范围/模式参数必须被拒绝，原请求与状态保持不变。
+        rev_err = self.call("revise", "B", "--mode", "sdd", "--target", "other.txt", ok=False)
+        self.assertIn(f"SD revise {NAME} A", rev_err)
+        after_b = self.call("next")
+        self.assertEqual(after_b["stage"], "AWAITING_B")
+        self.assertEqual(after_b["request"], b["request"])
+
+        # #8: 在普通未忽略 .agents/.claude 的干净 Git 项目上挂载并直接从挂载入口连续执行 next/new/plan。
+        fresh = self.base / "fresh-mounted-project"
+        fresh.mkdir()
+        self.execute("git", "-C", str(fresh), "init", "-q", "-b", "feat/mount")
+        self.execute("git", "-C", str(fresh), "config", "user.name", "挂载测试")
+        self.execute("git", "-C", str(fresh), "config", "user.email", "mount@example.invalid")
+        put(fresh / "openspec/config.yaml", "schema: spec-driven\n")
+        put(fresh / "page.txt", "首页")
+        self.execute("git", "-C", str(fresh), "add", ".")
+        self.execute("git", "-C", str(fresh), "commit", "-qm", "init")
+        self.execute(sys.executable, "-B", SOURCE / "manage.py", "--link-project", fresh)
+        mounted_sd = fresh / ".agents/skills/spec-delivery/scripts/sd.py"
+        self.assertEqual(
+            subprocess.run(["git", "-C", str(fresh), "status", "--porcelain"], capture_output=True, text=True).stdout.strip(),
+            "",
+        )
+        for cmd in (["next"], ["new", "mount-demo", "--target", "page.txt"], ["plan", "mount-demo"]):
+            p = subprocess.run(
+                [sys.executable, "-I", "-B", str(mounted_sd), *cmd],
+                cwd=fresh,
+                env=self.env,
+                capture_output=True,
+                text=True,
+                timeout=90,
+            )
+            self.assertEqual(p.returncode, 0, (cmd, p.stdout, p.stderr))
+
+        # 伪造的同名技能软链仍应被拒绝。
+        fake = self.base / "fake-mounted-project"
+        fake.mkdir()
+        self.execute("git", "-C", str(fake), "init", "-q", "-b", "feat/fake")
+        self.execute("git", "-C", str(fake), "config", "user.name", "挂载测试")
+        self.execute("git", "-C", str(fake), "config", "user.email", "mount@example.invalid")
+        put(fake / "openspec/config.yaml", "schema: spec-driven\n")
+        self.execute("git", "-C", str(fake), "add", ".")
+        self.execute("git", "-C", str(fake), "commit", "-qm", "init")
+        evil = self.base / "evil-skill"
+        evil.mkdir()
+        (fake / ".agents/skills").mkdir(parents=True)
+        (fake / ".agents/skills/spec-delivery").symlink_to(evil)
+        p_fake = subprocess.run(
+            [sys.executable, "-I", "-B", str(SOURCE / "skill/scripts/sd.py"), "new", "evil-demo"],
+            cwd=fake,
+            env=self.env,
+            capture_output=True,
+            text=True,
+            timeout=90,
+        )
+        self.assertNotEqual(p_fake.returncode, 0)
+        self.assertIn("拒绝链接或越界路径", p_fake.stderr)
+
+        # #12: zsh -f 下使用 README 中的 SD() 函数可执行 SD next。
+        if shutil.which("zsh"):
+            zsh_cmd = f'SD() {{ python3 -I -B "{self.sd}" "$@"; }}; SD next'
+            z = subprocess.run(["zsh", "-f", "-c", zsh_cmd], cwd=self.repo, env=self.env, capture_output=True, text=True)
+            self.assertEqual(z.returncode, 0, z.stdout + z.stderr)
+            self.assertIn("AWAITING_B", z.stdout)
+
+    def test_round2_p1_1_multibatch_runner_parsing(self):
+        """二轮 P1-1：多段输出按独立批次解析，禁止后续通过覆盖前序零用例/跳过/失败；双通过标人工复核。"""
+        if not shutil.which("node"):
+            self.skipTest("node unavailable")
+        sys.path.insert(0, str(self.sd.parent))
+        import evidence
+
+        # 单元测试：顺序反转、多 runner、ANSI、TAP、失败/跳过、多通过批次。
+        ansi_zero_then_pass = "\x1b[33mℹ tests 0\nℹ suites 0\nℹ pass 0\nℹ fail 0\x1b[0m\nℹ tests 1\nℹ pass 1\nℹ fail 0\n"
+        self.assertEqual(evidence.parse_runner_summary(ansi_zero_then_pass)["status"], "zero")
+
+        pass_then_zero = "ℹ tests 2\nℹ pass 2\nℹ fail 0\nℹ tests 0\nℹ pass 0\nℹ fail 0\n"
+        self.assertEqual(evidence.parse_runner_summary(pass_then_zero)["status"], "zero")
+
+        tap_zero_then_pass = (
+            "TAP version 13\n1..0\n# tests 0\n# pass 0\n# fail 0\n"
+            "TAP version 13\n1..1\nok 1 - ok\n# tests 1\n# pass 1\n# fail 0\n"
+        )
+        self.assertEqual(evidence.parse_runner_summary(tap_zero_then_pass)["status"], "zero")
+
+        # 单次 node TAP 输出只能算 1 批（manual=False），不得被重复计为 2 批。
+        single_tap = "TAP version 13\n# Subtest: A\nok 1 - A\n1..1\n# tests 1\n# suites 0\n# pass 1\n# fail 0\n"
+        s_tap = evidence.parse_runner_summary(single_tap)
+        self.assertEqual(s_tap["status"], "passed")
+        self.assertFalse(s_tap["manual"])
+
+        # 多 runner：unittest 通过 + node 失败 -> failed
+        multi_fail = "Ran 3 tests in 0.01s\n\nOK\nℹ tests 2\nℹ pass 1\nℹ fail 1\n"
+        self.assertEqual(evidence.parse_runner_summary(multi_fail)["status"], "failed")
+
+        # 多 runner：unittest 通过 + node 全部跳过 -> skipped
+        multi_skip = "Ran 3 tests in 0.01s\n\nOK\nℹ tests 1\nℹ pass 0\nℹ fail 0\nℹ skipped 1\n"
+        self.assertEqual(evidence.parse_runner_summary(multi_skip)["status"], "skipped")
+
+        # 双通过多批次 -> manual=True（不伪造总数）
+        multi_pass = "Ran 2 tests in 0.01s\n\nOK\nℹ tests 1\nℹ pass 1\nℹ fail 0\n"
+        s_multi = evidence.parse_runner_summary(multi_pass)
+        self.assertEqual(s_multi["status"], "multi_passed")
+        self.assertTrue(s_multi["manual"])
+
+        # 端到端真实 sh -c 双批次：空目录 node --test + other.test.mjs 必须阻断；两段独立 Verify 均通过。
+        empty_dir = self.repo / "target/empty"
+        empty_dir.mkdir(parents=True, exist_ok=True)
+        put(self.repo / "other.test.mjs", 'import test from "node:test"; test("OTHER", () => {});\n')
+        put(self.repo / "second.test.mjs", 'import test from "node:test"; test("SECOND", () => {});\n')
+        self.git("add", "other.test.mjs", "second.test.mjs")
+        self.git("commit", "-qm", "add node tests")
+        bad_combo = ["sh", "-c", "(cd target/empty && node --test) && node --test other.test.mjs"]
+        rev_combo = ["sh", "-c", "node --test other.test.mjs && (cd target/empty && node --test)"]
+        both_pass = ["sh", "-c", "node --test other.test.mjs && node --test second.test.mjs"]
+        v1 = ["node", "--test", "other.test.mjs"]
+        v2 = ["node", "--test", "second.test.mjs"]
+        junit_target = "target/junit.xml"
+        combo_junit = [
+            "sh",
+            "-c",
+            f"(cd target/empty && node --test) && node --test --test-reporter=junit --test-reporter-destination={junit_target} other.test.mjs",
+        ]
+        arts = dict(
+            ARTIFACTS,
+            **{
+                "tasks.md": "# Tasks\n\n## Global Constraints\n\n"
+                "- AC-01 | notice | 显示消息 | 首页提醒\n\n"
+                "## 1. 提醒\n\n### Task 1.1: 多批次验证\n\n- [ ] 1.1 AC-01 显示通知。\n"
+                f"- Verify: {json.dumps({'command': v1})}\n"
+                f"- Verify: {json.dumps({'command': v2})}\n"
+            },
+        )
+        self._plan_change(NAME, arts, "--target", "page.txt")
+        self.decide(self.call("request", "A"))
+        put(self.repo / "page.txt", "显示通知")
+        self.assertIn("明确零用例", self.call("test", "1.1", "--", *bad_combo, ok=False))
+        self.assertIn("明确零用例", self.call("test", "1.1", "--", *rev_combo, ok=False))
+        self.assertIn("明确零用例", self.call("test", "1.1", "--report", junit_target, "--", *combo_junit, ok=False))
+        # 双通过组合命令应标 manual=True，提示多段汇总关系需人工复核。
+        mp = self.call("test", "1.1", "--", *both_pass)
+        self.assertTrue(mp["manual"])
+        self.assertIn("多段测试汇总", mp["manualReason"])
+        # 两个独立 Verify 均 manual=False 且正常通过。
+        r1 = self.call("test", "1.1", "--", *v1)
+        r2 = self.call("test", "1.1", "--", *v2)
+        self.assertFalse(r1["manual"])
+        self.assertFalse(r2["manual"])
+        self.review("1.1")
+        self.call("done", "1.1")
+
+    def test_round2_p1_2_archive_race_and_untouched_exit(self):
+        """二轮 P1-2：归档工作树锁互斥、预检后二次核验、未落盘事务可安全退出，已落盘禁止重置。"""
+        self.begin("--target", "page.txt")
+        b = self.verify()
+        self.decide(b)
+
+        # 场景 A：预检返回后并发 SD new parallel-draft -> 被 worktree_lock 排他锁阻断，归档正常成功。
+        race_new = self.base / "race_new.py"
+        race_new.write_text(
+            f"""
+import os, subprocess, sys
+sys.path.insert(0, {str(self.sd.parent)!r})
+import sd, archive
+orig = archive.preflight_all_strict
+def hooked(*a, **k):
+    orig(*a, **k)
+    env = dict(os.environ, SD_SESSION='parallel-sess')
+    r = subprocess.run([sys.executable, '-I', '-B', {str(self.sd)!r}, 'new', 'parallel-draft'], env=env, capture_output=True, text=True)
+    assert r.returncode != 0, ('expected lock block', r.stdout, r.stderr)
+    assert '有未结束的操作' in r.stderr, r.stderr
+archive.preflight_all_strict = hooked
+sys.argv = ['sd.py', 'archive', {NAME!r}]
+import json
+print(json.dumps(sd.main(), ensure_ascii=False))
+"""
+        )
+        res_a = self.execute(sys.executable, "-I", "-B", str(race_new))
+        self.assertEqual(json.loads(res_a)["stage"], "ARCHIVED")
+        self.assertFalse((self.repo / "openspec/changes/parallel-draft").exists())
+
+        # 场景 B、C、D 在独立仓库执行，避免与已归档 notice 冲突。
+        alt = self.base / "repo-race-b"
+        alt.mkdir()
+        self.execute("git", "-C", str(alt), "init", "-q", "-b", "feat/race")
+        self.execute("git", "-C", str(alt), "config", "user.name", "race")
+        self.execute("git", "-C", str(alt), "config", "user.email", "race@example.invalid")
+        put(alt / "openspec/config.yaml", "schema: spec-driven\n")
+        put(alt / ".gitignore", "target/\n.superpowers/\n")
+        put(alt / "page.txt", "首页")
+        self.execute("git", "-C", str(alt), "add", ".")
+        self.execute("git", "-C", str(alt), "commit", "-qm", "init")
+
+        def alt_sd(action, *args, ok=True):
+            p = subprocess.run(
+                [sys.executable, "-I", "-B", str(self.sd), action, *args],
+                cwd=alt,
+                env=self.env,
+                capture_output=True,
+                text=True,
+                timeout=90,
+            )
+            self.assertEqual(p.returncode == 0, ok, (action, args, p.stdout, p.stderr))
+            return json.loads(p.stdout) if ok else p.stderr
+
+        alt_sd("new", NAME, "--target", "page.txt")
+        rem = dict(ARTIFACTS)
+        while rem:
+            info = alt_sd("plan", NAME)
+            k = next(p for p in rem if p.split(".")[0].split("/")[0] == info["artifactId"])
+            put(alt / "openspec/changes" / NAME / k, rem.pop(k))
+        alt_a = alt_sd("request", NAME, "A")
+        put(
+            self.store / "authority" / (alt_a["request"] + ".json"),
+            json.dumps(dict(request=alt_a, decision="approved", note="ok")),
+        )
+        put(alt / "page.txt", "显示通知")
+        for step in ("1.1", "final"):
+            alt_sd("test", NAME, step, "--", *PASS)
+            put(alt / "target/review.md", "ok")
+            alt_sd("review", NAME, step, "--kind", "self", "--file", "target/review.md")
+            if step == "1.1":
+                alt_sd("done", NAME, step)
+        alt_prev = alt_sd("preview", NAME)
+        put(Path(alt_prev["copy"]) / "openspec/specs/notice/spec.md", MAIN)
+        alt_b = alt_sd("request", NAME, "B")
+        put(
+            self.store / "authority" / (alt_b["request"] + ".json"),
+            json.dumps(dict(request=alt_b, decision="approved", note="ok")),
+        )
+        race_ext = self.base / "race_ext.py"
+        race_ext.write_text(
+            f"""
+import pathlib, sys
+sys.path.insert(0, {str(self.sd.parent)!r})
+import sd, archive
+orig = archive.preflight_all_strict
+def hooked(*a, **k):
+    orig(*a, **k)
+    (pathlib.Path.cwd() / 'outside-concurrent.txt').write_text('ext')
+archive.preflight_all_strict = hooked
+sys.argv = ['sd.py', 'archive', {NAME!r}]
+try:
+    sd.main()
+except ValueError as e:
+    sys.exit('交付停止 — ' + str(e))
+"""
+        )
+        pe = subprocess.run([sys.executable, "-I", "-B", str(race_ext)], cwd=alt, env=self.env, capture_output=True, text=True)
+        self.assertNotEqual(pe.returncode, 0)
+        self.assertIn("尚未写入任何文件", pe.stderr)
+        (alt / "outside-concurrent.txt").unlink()
+        self.assertEqual(alt_sd("next", NAME)["stage"], "ACCEPTED")
+        self.assertFalse((alt / "openspec/specs/notice/spec.md").exists())
+
+        # 场景 C：模拟写入 开始归档 后、零落盘前崩溃且外部改动 -> next 提示 untouchedTransaction，revise B 可安全退出。
+        race_zero = self.base / "race_zero.py"
+        race_zero.write_text(
+            f"""
+import pathlib, sys
+sys.path.insert(0, {str(self.sd.parent)!r})
+import sd, archive
+orig = archive.remaining
+def hooked(*a, **k):
+    (pathlib.Path.cwd() / 'drift-before-write.txt').write_text('drift')
+    sys.exit(9)
+archive.remaining = hooked
+sys.argv = ['sd.py', 'archive', {NAME!r}]
+sd.main()
+"""
+        )
+        subprocess.run([sys.executable, "-I", "-B", str(race_zero)], cwd=alt, env=self.env, capture_output=True, text=True)
+        nxt_u = alt_sd("next", NAME)
+        self.assertTrue(nxt_u["untouchedTransaction"])
+        self.assertEqual(nxt_u["next"], f"SD revise {NAME} B")
+        alt_sd("revise", NAME, "B")
+        self.assertEqual(alt_sd("next", NAME)["stage"], "VERIFYING")
+        (alt / "drift-before-write.txt").unlink()
+        alt_sd("test", NAME, "final", "--", *PASS)
+        alt_sd("review", NAME, "final", "--kind", "self", "--file", "target/review.md")
+        alt_prev2 = alt_sd("preview", NAME)
+        put(Path(alt_prev2["copy"]) / "openspec/specs/notice/spec.md", MAIN)
+        alt_b2 = alt_sd("request", NAME, "B")
+        put(
+            self.store / "authority" / (alt_b2["request"] + ".json"),
+            json.dumps(dict(request=alt_b2, decision="approved", note="ok")),
+        )
+
+        # 场景 D：一旦已写入首份主规格后中断 -> revise B 必须严格拒绝，只能 SD archive 恢复。
+        race_written = self.base / "race_written.py"
+        race_written.write_text(
+            f"""
+import pathlib, sys
+sys.path.insert(0, {str(self.sd.parent)!r})
+import sd, archive
+orig = archive.remaining
+archive.remaining = lambda s, b: sys.exit(9) if (pathlib.Path.cwd() / 'openspec/specs/notice/spec.md').exists() else orig(s, b)
+sys.argv = ['sd.py', 'archive', {NAME!r}]
+sd.main()
+"""
+        )
+        subprocess.run([sys.executable, "-I", "-B", str(race_written)], cwd=alt, env=self.env, capture_output=True, text=True)
+        self.assertTrue((alt / "openspec/specs/notice/spec.md").exists())
+        self.assertIn("禁止重置", alt_sd("revise", NAME, "B", ok=False))
+        self.assertEqual(alt_sd("archive", NAME)["stage"], "ARCHIVED")
+
+    def test_round2_p1_3_link_project_boundary_and_atomicity(self):
+        """二轮 P1-3：拒绝符号链接父目录越界、预览与执行统一拦截非目录父路径、第二步失败原子回滚。"""
+        manager = SOURCE / "manage.py"
+        # 越界 .agents 软链 -> 预览与执行均拒绝，outside 零写入。
+        outside = self.base / "outside-target"
+        outside.mkdir()
+        proj_out = self.base / "proj-symlink-parent"
+        proj_out.mkdir()
+        (proj_out / ".agents").symlink_to(outside)
+        for extra in (("--dry-run",), ()):
+            p = subprocess.run(
+                [sys.executable, "-B", str(manager), "--link-project", str(proj_out), *extra],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(p.returncode, 0)
+            self.assertIn("符号链接父目录", p.stderr)
+        self.assertEqual(list(outside.iterdir()), [])
+
+        # .claude/skills 为普通文件 -> 预览与执行均拒绝，零残留。
+        proj_file = self.base / "proj-file-parent"
+        proj_file.mkdir()
+        self.execute("git", "-C", str(proj_file), "init", "-q", "-b", "feat/link")
+        put(proj_file / ".claude/skills", "user plain file")
+        for extra in (("--dry-run",), ()):
+            p = subprocess.run(
+                [sys.executable, "-B", str(manager), "--link-project", str(proj_file), *extra],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(p.returncode, 0)
+            self.assertIn("父路径不是目录", p.stderr)
+        self.assertFalse((proj_file / ".agents").exists())
+        ex = proj_file / ".git/info/exclude"
+        if ex.exists():
+            self.assertNotIn("spec-delivery-project", ex.read_text())
+        self.assertEqual((proj_file / ".claude/skills").read_text(), "user plain file")
+
+        # 注入第二步 symlink 失败 -> 完整回滚第一软链、新建空目录及 .git/info/exclude。
+        proj_rb = self.base / "proj-rollback space"
+        proj_rb.mkdir()
+        self.execute("git", "-C", str(proj_rb), "init", "-q", "-b", "feat/link")
+        ex_rb = proj_rb / ".git/info/exclude"
+        orig_ex = ex_rb.read_text() if ex_rb.exists() else None
+        rb_script = (
+            f"import pathlib, sys; sys.path.insert(0, {str(SOURCE)!r}); import manage; "
+            "orig = pathlib.Path.symlink_to; count = [0]; "
+            "def fail_second(self, target, target_is_directory=False): "
+            "  count[0] += 1; "
+            "  raise OSError('injected second link failure') if count[0] == 2 else orig(self, target, target_is_directory=target_is_directory); "
+            "pathlib.Path.symlink_to = fail_second; "
+            f"manage.link_project({str(proj_rb)!r})"
+        )
+        p_rb = subprocess.run([sys.executable, "-B", "-c", rb_script], capture_output=True, text=True)
+        self.assertNotEqual(p_rb.returncode, 0)
+        self.assertFalse((proj_rb / ".agents").exists())
+        self.assertFalse((proj_rb / ".claude").exists())
+        self.assertEqual(ex_rb.read_text() if ex_rb.exists() else None, orig_ex)
+
+        # 正常含空格项目挂载 + 幂等。
+        self.execute(sys.executable, "-B", manager, "--link-project", proj_rb)
+        self.execute(sys.executable, "-B", manager, "--link-project", proj_rb)
+        self.assertTrue((proj_rb / ".agents/skills/spec-delivery").is_symlink())
+        self.assertTrue((proj_rb / ".claude/skills/spec-delivery").is_symlink())
+
+    def test_round2_p1_4_install_sh_strict_args(self):
+        """二轮 P1-4：sh/bash/zsh 下 install.sh 帮助零写入，未知/拼错/重复/冲突参数拒绝。"""
+        installer = str(SOURCE / "install.sh")
+        shells = [s for s in ("sh", "bash", "zsh") if shutil.which(s)]
+        self.assertTrue(shells)
+        for sh_bin in shells:
+            p_help = self.base / f"inst-help-{sh_bin}"
+            p_help.mkdir()
+            r_help = subprocess.run([sh_bin, installer, "--project", str(p_help), "--help"], env=self.env, capture_output=True, text=True)
+            self.assertEqual(r_help.returncode, 0, (sh_bin, r_help.stderr))
+            self.assertEqual(list(p_help.iterdir()), [])
+
+            p_typo = self.base / f"inst-typo-{sh_bin}"
+            p_typo.mkdir()
+            r_typo = subprocess.run([sh_bin, installer, "--project", str(p_typo), "--dryrun"], env=self.env, capture_output=True, text=True)
+            self.assertEqual(r_typo.returncode, 2, (sh_bin, r_typo.stdout, r_typo.stderr))
+            self.assertEqual(list(p_typo.iterdir()), [])
+
+            p_dry = self.base / f"inst-dry-{sh_bin}"
+            p_dry.mkdir()
+            r_dry = subprocess.run([sh_bin, installer, "--project", str(p_dry), "--dry-run"], env=self.env, capture_output=True, text=True)
+            self.assertEqual(r_dry.returncode, 0, (sh_bin, r_dry.stderr))
+            self.assertEqual(list(p_dry.iterdir()), [])
+
+            for bad_args in (
+                ["--project", str(p_dry), "--clients", "codex"],
+                ["--project", str(p_dry), "--project", str(p_dry)],
+                ["--clients", "codex", "--clients", "claude"],
+                ["--sync", "--dry-run"],
+                ["--update-grilling", "--offline"],
+                ["--unknown"],
+            ):
+                r_bad = subprocess.run([sh_bin, installer, *bad_args], env=self.env, capture_output=True, text=True)
+                self.assertEqual(r_bad.returncode, 2, (sh_bin, bad_args, r_bad.stdout, r_bad.stderr))
+
+    def test_round2_p2_1_session_source_isolation_and_legacy(self):
+        """二轮 P2-1：会话持有人绑定来源+客户端+ID，旧无前缀记录不放宽执行权。"""
+        self.env["SD_SESSION"] = "terminal-01"
+        created = self.call("new", "--target", "page.txt")
+        # 同值不同来源：CLAUDE_SESSION_ID=terminal-01 不得通过。
+        self.env.pop("SD_SESSION", None)
+        self.env["CLAUDE_SESSION_ID"] = "terminal-01"
+        self.assertFalse(self.call("next")["owned"])
+        self.call("plan", ok=False)
+        # 即使伪造 SD_CLIENT=claude + SD_SESSION=terminal-01 也因来源类型不同（sd vs env）被拒绝。
+        self.env.pop("CLAUDE_SESSION_ID", None)
+        self.env["SD_SESSION"] = "terminal-01"
+        self.env["SD_CLIENT"] = "claude"
+        self.assertFalse(self.call("next")["owned"])
+        # 恢复同源同客户端同值 -> 通过。
+        self.env.pop("SD_CLIENT", None)
+        self.assertTrue(self.call("next")["owned"])
+
+        # 旧格式无前缀 owner 迁移检查：同源同客户端放行，跨客户端或 terminal 被 env 冒充拒绝。
+        st_path = self.store / "approvals" / (
+            next((self.store / "approvals").glob("*/*/state.json")).relative_to(self.store / "approvals")
+        )
+        st = json.loads(st_path.read_text())
+        st["owner"] = "terminal-01"
+        st["client"] = "terminal"
+        put(st_path, json.dumps(st))
+        self.assertTrue(self.call("next")["owned"])
+        self.env.pop("SD_SESSION", None)
+        self.env["CLAUDE_SESSION_ID"] = "terminal-01"
+        self.assertFalse(self.call("next")["owned"])
+        st["client"] = "claude"
+        put(st_path, json.dumps(st))
+        self.assertTrue(self.call("next")["owned"])
+        self.env.pop("CLAUDE_SESSION_ID", None)
+        self.env["SD_SESSION"] = "terminal-01"
+        self.env["SD_CLIENT"] = "terminal"
+        self.assertFalse(self.call("next")["owned"])
+
+    def test_round2_p2_2_quoted_approval_queue(self):
+        """二轮 P2-2：技能路径含空格与单引号时 next.queue 安全引用，并输出 queueArgv。"""
+        weird_skill = self.base / "space new/a'b/skill"
+        shutil.copytree(SOURCE / "skill", weird_skill)
+        self.sd = weird_skill / "scripts/sd.py"
+        self.plan("--target", "page.txt")
+        a = self.call("request", "A")
+        nxt = self.call("next")
+        expected_swift = str(weird_skill / "scripts/Approval.swift")
+        self.assertEqual(nxt["queueArgv"], ["swift", expected_swift])
+        for sh_bin in [s for s in ("sh", "bash", "zsh") if shutil.which(s)]:
+            p = subprocess.run(
+                [sh_bin, "-c", 'eval "set -- $QUEUE"; printf "%s\\n" "$#" "$1" "$2"'],
+                env={**self.env, "QUEUE": nxt["queue"]},
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertEqual(p.stdout.splitlines(), ["2", "swift", expected_swift])
+        if shutil.which("swift"):
+            chk = subprocess.run(
+                [*nxt["queueArgv"], "--check", a["request"]],
+                cwd=self.repo,
+                env=self.env,
+                capture_output=True,
+                text=True,
+                timeout=90,
+            )
+            self.assertEqual(chk.returncode, 0, chk.stdout + chk.stderr)
+
+    def test_round2_p2_3_next_gate_consistency_and_archiving_owner(self):
+        """二轮 P2-3：证据缺失/损坏/过期时 next 与门禁一致；多个 ARCHIVING 或非持有人不盲目建议 archive。"""
+        self.begin("--target", "page.txt")
+        final_log = None
+        for num in ("1.1", "final"):
+            res = self.call("test", num, "--", *PASS)
+            self.review(num)
+            if num == "1.1":
+                self.call("done", num)
+            else:
+                final_log = Path(res["log"])
+        prev = self.call("preview")
+        self.out = Path(prev["copy"]) / "openspec/specs/notice/spec.md"
+        # 未写合并主规格前，next 不得盲目建议 request B。
+        nxt_unmerged = self.call("next")
+        self.assertFalse(nxt_unmerged["previewReady"])
+        self.assertNotIn("request", nxt_unmerged["next"])
+        put(self.out, MAIN)
+        self.assertTrue(self.call("next")["previewReady"])
+        self.assertEqual(self.call("next")["next"], f"SD request {NAME} B")
+
+        # 移走 final 日志后，next 必须识别 corrupted 并阻断，不再建议 request B。
+        saved_log = self.base / "saved-final.log"
+        final_log.rename(saved_log)
+        nxt_bad = self.call("next")
+        self.assertTrue(nxt_bad["blocked"])
+        self.assertEqual(nxt_bad["evidence"]["state"], "corrupted")
+        self.assertNotEqual(nxt_bad["next"], f"SD request {NAME} B")
+        self.call("request", "B", ok=False)
+        saved_log.rename(final_log)
+
+        # 修改代码使现有证据过期 -> state == stale。
+        put(self.repo / "page.txt", "显示通知-已变更")
+        nxt_stale = self.call("next")
+        self.assertEqual(nxt_stale["evidence"]["state"], "stale")
+        put(self.repo / "page.txt", "显示通知")
+
+        # ARCHIVING 非持有人查询无参数 next 不盲目建议 SD archive。
+        b = self.call("request", "B")
+        self.decide(b)
+        other_draft = "second-draft"
+        self._call_change(other_draft, "new", "--target", "page.txt")
+        draft_dir = self.repo / "openspec/changes" / other_draft
+        put(
+            draft_dir / "specs/other/spec.md",
+            "## ADDED Requirements\n\n### Requirement: 其他\n\nS SHALL x.\n\n#### Scenario: D\n- **WHEN** a\n- **THEN** b\n",
+        )
+        self.call("revise", "B")
+        self.call("test", "final", "--", *PASS)
+        self.review("final")
+        pv2 = self.call("preview")
+        put(Path(pv2["copy"]) / "openspec/specs/notice/spec.md", MAIN)
+        b2 = self.call("request", "B")
+        self.decide(b2)
+        runner = (
+            'import sys;sys.path.insert(0,sys.argv[1]);import sd,archive;sys.argv=["sd.py","archive","'
+            + NAME
+            + '"];orig=archive.run;archive.run=lambda *a,**k:sys.exit(9) if "--all" in a else orig(*a,**k);sd.main()'
+        )
+        self.execute(sys.executable, "-I", "-B", "-c", runner, str(self.sd.parent), ok=False)
+        self.env["SD_SESSION"] = "observer-other"
+        unarg_obs = json.loads(self.execute(sys.executable, "-I", self.sd, "next"))
+        self.assertEqual(unarg_obs["archiving"], [NAME])
+        self.assertFalse(unarg_obs["archivingOwners"][NAME]["owned"])
+        self.assertEqual(unarg_obs["next"], f"SD next {NAME}")
+
+    def test_round2_p2_4_bounded_output_and_doctor_matrix(self):
+        """二轮 P2-4：250 条 Verify next 输出有界且可分页，100 KB 正文 read 有界且支持按需读取，doctor 返回分阶段能力矩阵。"""
+        verifies = "\n".join(
+            "- Verify: " + json.dumps({"command": ["node", "--test", f"tests/mod_{i:03d}/case_{i:03d}.test.mjs"]})
+            for i in range(250)
+        )
+        arts = dict(
+            ARTIFACTS,
+            **{
+                "tasks.md": "# Tasks\n\n## Global Constraints\n\n"
+                "- AC-01 | notice | 显示消息 | 首页提醒\n\n"
+                "## 1. 提醒\n\n### Task 1.1: 大量校验\n\n- [ ] 1.1 AC-01 显示通知。\n"
+                + verifies
+                + "\n"
+            },
+        )
+        self._plan_change(NAME, arts, "--target", "page.txt")
+        self.decide(self.call("request", "A"))
+        raw_next = self.execute(sys.executable, "-I", self.sd, "next", NAME)
+        self.assertLess(len(raw_next.encode("utf-8")), 4096)
+        nxt = json.loads(raw_next)
+        self.assertEqual(nxt["evidence"]["missingCount"], 250)
+        self.assertEqual(nxt["nextCheck"]["command"][-1], "tests/mod_000/case_000.test.mjs")
+        self.assertIn("detailsHint", nxt)
+        paged = json.loads(
+            self.execute(sys.executable, "-I", self.sd, "next", NAME, "--details", "--offset", "0", "--limit", "10")
+        )
+        self.assertEqual(len(paged["missing"]), 10)
+        self.assertEqual(paged["pagination"]["totalMissing"], 250)
+        self.assertTrue(paged["pagination"]["hasMore"])
+
+        # 100,000 ASCII 字符正文：默认提示大纲与按需参数；--section / --offset / --full 均可用。
+        big_body = (
+            "# Big Method\n\n## Alpha Section\n\n"
+            + ("A" * 50000)
+            + "\n\n## Beta Target\n\nTARGET_SENTINEL\n\n"
+            + ("B" * 50000)
+            + "\n"
+        )
+        put(self.home / ".agents/skills/openspec/SKILL.md", "---\nname: openspec\n---\n" + big_body)
+        raw_read = self.execute(sys.executable, "-I", self.sd, "read", "openspec")
+        self.assertLess(len(raw_read.encode("utf-8")), 4096)
+        self.assertIn("Alpha Section", raw_read)
+        self.assertIn("--section", raw_read)
+        self.assertIn("TARGET_SENTINEL", self.execute(sys.executable, "-I", self.sd, "read", "openspec", "--section", "Beta Target"))
+        sliced = self.execute(sys.executable, "-I", self.sd, "read", "openspec", "--offset", "0", "--limit", "120")
+        self.assertIn("# Big Method", sliced)
+        self.assertIn("继续读取", sliced)
+        full = self.execute(sys.executable, "-I", self.sd, "read", "openspec", "--full")
+        self.assertGreater(len(full), 100000)
+
+        # doctor 分阶段能力矩阵：缺少 openspec-sync-specs 时明确标 blocked。
+        doc = json.loads(self.execute(sys.executable, "-I", self.sd, "doctor"))
+        caps = doc["capabilities"]
+        self.assertEqual(set(caps), {"planning", "implement", "sync", "approval", "archive"})
+        self.assertEqual(caps["planning"], "ok")
+        self.assertTrue(caps["sync"].startswith("blocked"))
+        self.assertTrue(caps["archive"].startswith("blocked"))
 
 
 if __name__ == "__main__":

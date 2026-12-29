@@ -2,12 +2,17 @@
 
 import datetime
 import difflib
+import json
+import os
 import re
 import shutil
+import subprocess
+import tempfile
 import uuid
 from pathlib import Path
 
 import approval
+import audit
 import check
 from native import need, run, sha, signature
 from state import (
@@ -30,6 +35,7 @@ from state import (
     save,
     scope_key,
     tree,
+    workspace,
     write,
 )
 
@@ -66,6 +72,100 @@ def assert_unchanged(s):
         "暂存区 openspec/specs/ 或 openspec/changes/archive/ 发生变化，先审计",
     )
     need(clean_path(CHANGES + s["id"]).is_dir(), "活动变更缺失")
+
+
+def refresh_protected_baseline(s):
+    """仅当受保护路径的变化全部来自其他已批准且不重叠的归档收据时，刷新当前变更基线快照。"""
+    need(clean_path(CHANGES + s["id"]).is_dir(), "活动变更缺失")
+    current = protected_snapshot()
+    current_index = protected_index()
+    if current == s["protected"] and current_index == s["protectedIndex"]:
+        return dict(sources=[], paths=[], changed=False)
+    info = audit.verify_protected_refresh(s, current, current_index)
+    s["protected"] = current
+    s["protectedIndex"] = current_index
+    return dict(sources=info["sources"], paths=info["paths"], changed=True)
+
+
+def can_refresh_protected_baseline(s):
+    """只读探测当前受保护路径变化是否可经已批准收据安全刷新。"""
+    try:
+        need(clean_path(CHANGES + s["id"]).is_dir(), "活动变更缺失")
+        current = protected_snapshot()
+        current_index = protected_index()
+        if current == s["protected"] and current_index == s["protectedIndex"]:
+            return None
+        return audit.verify_protected_refresh(s, current, current_index)
+    except ValueError:
+        return None
+
+
+def preflight_all_strict(s, body, source_dir):
+    """在首次落盘前于隔离副本模拟归档后全仓 openspec validate --all --strict。"""
+    with tempfile.TemporaryDirectory() as tmp:
+        trial = Path(tmp).resolve()
+        (trial / "openspec/specs").mkdir(parents=True)
+        (trial / "openspec/changes").mkdir(parents=True)
+        for name in ("openspec/config.yaml", "openspec/config.yml"):
+            src = clean_path(name)
+            if src.is_file():
+                shutil.copyfile(src, trial / name)
+        spec_src = clean_path(SPEC.rstrip("/"))
+        if spec_src.exists():
+            tree(spec_src)
+            shutil.copytree(spec_src, trial / SPEC.rstrip("/"), dirs_exist_ok=True)
+        for name, (_, new) in body["preview"]["ops"].items():
+            target = trial / name
+            if new is None:
+                target.unlink(missing_ok=True)
+                parent = target.parent
+                spec_root = trial / "openspec/specs"
+                while parent != spec_root and parent.is_relative_to(spec_root):
+                    if parent.is_dir() and not any(parent.iterdir()):
+                        parent.rmdir()
+                        parent = parent.parent
+                    else:
+                        break
+            else:
+                data = (source_dir / name).read_bytes()
+                need(sha(data) == new, "预检时冻结预览文件已变化 " + name)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(data)
+        changes_root = clean_path(CHANGES.rstrip("/"))
+        if changes_root.is_dir():
+            for child in sorted(changes_root.iterdir()):
+                if child.name in ("archive", s["id"]) or not child.is_dir():
+                    continue
+                tree(child)
+                shutil.copytree(child, trial / CHANGES / child.name)
+        proc = subprocess.run(
+            ["openspec", "validate", "--all", "--strict", "--json"],
+            cwd=trial,
+            text=True,
+            capture_output=True,
+            timeout=90,
+            env={
+                **os.environ,
+                "OPENSPEC_TELEMETRY": "0",
+                "DO_NOT_TRACK": "1",
+                "OPENSPEC_NO_UPDATE_CHECK": "1",
+            },
+        )
+        if proc.returncode != 0:
+            blockers = []
+            try:
+                payload = json.loads(proc.stdout)
+                for item in payload.get("items", []):
+                    if not item.get("valid"):
+                        issues = item.get("issues", [])
+                        msg = issues[0].get("message", "校验失败") if issues else "校验失败"
+                        blockers.append(f"{item.get('type', 'item')}:{item.get('id', '?')}（{msg[:120]}）")
+            except (ValueError, TypeError, AttributeError):
+                pass
+            detail = "；".join(blockers[:8]) or (proc.stderr or proc.stdout).strip()[:300]
+            raise ValueError(
+                f"归档前全仓严格校验未通过（未写入文件），阻塞项：{detail}。请先补齐或处理无关未完成草稿后再归档"
+            )
 
 
 def prepare(s):
@@ -373,78 +473,150 @@ def remaining(s, body):
     return src, dest
 
 
-def apply(s, body):
-    with lock(root_lock() / "archive-write"):
-        req = s["requests"]["B"]["request"]
-        receipt = instance_dir(s) / "completed.json"
-        if receipt.exists():
-            need(
-                s["stage"] == "ARCHIVING"
-                and s["transaction"] == req
-                and load(receipt) == dict(request=req, preview=body["preview"]),
-                "B 已消费或收据异常",
-            )
-            src, dest = remaining(s, body)
-            for n, pair in body["preview"]["ops"].items():
-                if pair[1] is None:
-                    prune_empty_spec_dirs(clean_path(n))
-            need(
-                not src.exists()
-                and all(file_hash(clean_path(n)) == pair[1] for n, pair in body["preview"]["ops"].items()),
-                "已消费事务与现场不符",
-            )
-            s["stage"] = "ARCHIVED"
-            write(s, "复核归档收据", request=req)
-            cleanup_workspace_preview(s)
-            return dict(stage=s["stage"], archive=body["preview"]["destination"])
-        if s["stage"] != "ARCHIVING":
-            need(not clean_path(body["preview"]["destination"]).exists(), "归档重名")
-            s.update(stage="ARCHIVING", transaction=req, index=signature(git("ls-files", "--stage")))
-            write(s, "开始归档", request=req)
-        need(s["transaction"] == req, "事务编号不匹配")
-        src, dest = remaining(s, body)
-        source_dir = frozen_root(s) if s.get("frozenPreview") else preview_root(s)
-        for name, (old, new) in body["preview"]["ops"].items():
-            path = clean_path(name)
-            if file_hash(path) == new:
-                if new is None:
-                    prune_empty_spec_dirs(path)
+def other_changes_snapshot(s):
+    """采集除 archive 与当前变更外的其他活动变更目录快照，用于预检后二次核验并发变动。"""
+    changes_root = clean_path(CHANGES.rstrip("/"))
+    if not changes_root.is_dir():
+        return {}
+    snap = {}
+    for child in sorted(changes_root.iterdir()):
+        if child.name in ("archive", s["id"]) or not child.is_dir():
+            continue
+        snap[child.name] = tree(child)
+    return snap
+
+
+def assert_untouched_transaction(s):
+    """严谨核验 ARCHIVING 事务尚未执行任何实际落盘或移动，才允许安全退出并重新验收。"""
+    need(s["stage"] == "ARCHIVING", "当前不在 ARCHIVING 阶段")
+    receipt = instance_dir(s) / "completed.json"
+    need(not receipt.exists(), "归档收据已存在，禁止重置")
+    need(s.get("archiveWrites", 0) == 0, "归档事务已发生实际落盘，禁止重置；请用 SD archive 恢复")
+    events_path = instance_dir(s) / "events.jsonl"
+    if events_path.is_file():
+        tx_id = s.get("transaction")
+        in_tx = False
+        for line in events_path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
                 continue
-            need(src.exists() and file_hash(path) == old, "同步顺序或输入变化")
-            approval.require(s, "A")
-            approval.require(s, "B", body)
-            if new is None:
-                path.unlink()
-                prune_empty_spec_dirs(path)
-            else:
-                data = (source_dir / name).read_bytes()
-                need(sha(data) == new, "预览已变化")
-                if old is None:
-                    path.parent.mkdir(parents=True, exist_ok=True)
-                    atomic(path, data, create_only=True)
-                else:
-                    atomic(path, data, old)
-            write(s, "已应用目标", path=name)
-        run("openspec", "validate", "--specs", "--strict")
-        src, dest = remaining(s, body)
-        approval.require(s, "A")
-        approval.require(s, "B", body)
-        if src.exists():
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            need(not dest.exists(), "归档重名")
-            src.rename(dest)
-            write(s, "已移动活动变更")
-        run("openspec", "validate", "--all", "--strict")
-        need(all(c["name"] != s["id"] for c in check.openspec("list")["changes"]), "活动列表仍有本变更")
-        remaining(s, body)
+            ev = json.loads(line)
+            if ev.get("action") == "开始归档" and ev.get("request") == tx_id:
+                in_tx = True
+            elif in_tx and ev.get("action") in ("已应用目标", "已移动活动变更", "归档完成"):
+                raise ValueError("归档事务日志显示已发生实际写入，禁止重置；请用 SD archive 恢复")
+    body = approval.require(s, "B")
+    op = body["preview"]
+    src = clean_path(CHANGES + s["id"])
+    dest = clean_path(op["destination"])
+    need(src.is_dir() and not dest.exists(), "活动变更或归档目标状态已变化，禁止重置")
+    need(tree(src) == op["contents"], "活动变更内容已变化，禁止重置")
+    for name, (old, _) in op["ops"].items():
+        need(file_hash(clean_path(name)) == old, f"目标主规格已变化，禁止重置：{name}")
+    need(protected_snapshot() == s["protected"], "受保护路径已变化，禁止重置")
+    need(protected_index() == s["protectedIndex"], "暂存区受保护路径已变化，禁止重置")
+
+
+def is_untouched_transaction(s):
+    try:
+        assert_untouched_transaction(s)
+        return True
+    except (ValueError, OSError, KeyError):
+        return False
+
+
+def apply(s, body):
+    req = s["requests"]["B"]["request"]
+    receipt = instance_dir(s) / "completed.json"
+    if receipt.exists():
         need(
-            all(file_hash(clean_path(n)) == pair[1] for n, pair in body["preview"]["ops"].items()),
-            "落盘结果不一致",
+            s["stage"] == "ARCHIVING"
+            and s["transaction"] == req
+            and load(receipt) == dict(request=req, preview=body["preview"]),
+            "B 已消费或收据异常",
         )
+        src, dest = remaining(s, body)
+        for n, pair in body["preview"]["ops"].items():
+            if pair[1] is None:
+                prune_empty_spec_dirs(clean_path(n))
+        need(
+            not src.exists()
+            and all(file_hash(clean_path(n)) == pair[1] for n, pair in body["preview"]["ops"].items()),
+            "已消费事务与现场不符",
+        )
+        s["stage"] = "ARCHIVED"
+        write(s, "复核归档收据", request=req)
+        cleanup_workspace_preview(s)
+        return dict(stage=s["stage"], archive=body["preview"]["destination"])
+    if s["stage"] != "ARCHIVING":
+        need(not clean_path(body["preview"]["destination"]).exists(), "归档重名")
+        before_others = other_changes_snapshot(s)
+        before_candidate = workspace(s)
+        before_index = signature(git("ls-files", "--stage"))
+        source_dir = frozen_root(s) if s.get("frozenPreview") else preview_root(s)
+        preflight_all_strict(s, body, source_dir)
+        # 持久化 ARCHIVING 前二次核验，防止预检窗口内发生并发新建/修改导致事务半卡死。
         approval.require(s, "A")
         approval.require(s, "B", body)
-        save(receipt, dict(request=req, preview=body["preview"]))
-        s["stage"] = "ARCHIVED"
-        write(s, "归档完成", request=req)
-        cleanup_workspace_preview(s)
+        assert_unchanged(s)
+        need(not clean_path(body["preview"]["destination"]).exists(), "归档预检期间目标已出现")
+        if (
+            workspace(s) != body["candidate"]
+            or workspace(s) != before_candidate
+            or other_changes_snapshot(s) != before_others
+            or signature(git("ls-files", "--stage")) != before_index
+        ):
+            raise ValueError("归档预检期间工作区发生变化，尚未写入任何文件，请核对后重试或 revise B")
+        for name, (_, new) in body["preview"]["ops"].items():
+            if new is not None:
+                need(file_hash(source_dir / name) == new, "归档预检期间冻结预览发生变化")
+        s.update(stage="ARCHIVING", transaction=req, index=before_index, archiveWrites=0)
+        write(s, "开始归档", request=req)
+    need(s["transaction"] == req, "事务编号不匹配")
+    src, dest = remaining(s, body)
+    source_dir = frozen_root(s) if s.get("frozenPreview") else preview_root(s)
+    for name, (old, new) in body["preview"]["ops"].items():
+        path = clean_path(name)
+        if file_hash(path) == new:
+            if new is None:
+                prune_empty_spec_dirs(path)
+            continue
+        need(src.exists() and file_hash(path) == old, "同步顺序或输入变化")
+        approval.require(s, "A")
+        approval.require(s, "B", body)
+        s["archiveWrites"] = s.get("archiveWrites", 0) + 1
+        if new is None:
+            path.unlink()
+            prune_empty_spec_dirs(path)
+        else:
+            data = (source_dir / name).read_bytes()
+            need(sha(data) == new, "预览已变化")
+            if old is None:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                atomic(path, data, create_only=True)
+            else:
+                atomic(path, data, old)
+        write(s, "已应用目标", path=name)
+    run("openspec", "validate", "--specs", "--strict")
+    src, dest = remaining(s, body)
+    approval.require(s, "A")
+    approval.require(s, "B", body)
+    if src.exists():
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        need(not dest.exists(), "归档重名")
+        s["archiveWrites"] = s.get("archiveWrites", 0) + 1
+        src.rename(dest)
+        write(s, "已移动活动变更")
+    run("openspec", "validate", "--all", "--strict")
+    need(all(c["name"] != s["id"] for c in check.openspec("list")["changes"]), "活动列表仍有本变更")
+    remaining(s, body)
+    need(
+        all(file_hash(clean_path(n)) == pair[1] for n, pair in body["preview"]["ops"].items()),
+        "落盘结果不一致",
+    )
+    approval.require(s, "A")
+    approval.require(s, "B", body)
+    save(receipt, dict(request=req, preview=body["preview"]))
+    s["stage"] = "ARCHIVED"
+    write(s, "归档完成", request=req)
+    cleanup_workspace_preview(s)
     return dict(stage=s["stage"], archive=body["preview"]["destination"])

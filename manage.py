@@ -27,6 +27,7 @@ from native import (
     PUBLIC,
     SHARED,
     doctor,
+    grilling_status,
     names,
     need,
     only_native,
@@ -264,7 +265,7 @@ def journal():
 
 # 先保存原始字节、权限和前后摘要，再逐文件复核与写入。链接与自检通过后才将快照标成有效。
 # 多文件更新并非单次原子操作。异常时只撤销仍符合预期的写入，避免覆盖并发修改。
-def commit(edits, check_link=True):
+def commit(edits, check_link=True, doctor_script=None):
     if not edits:
         print("已同步，无需写入")
         return
@@ -280,6 +281,7 @@ def commit(edits, check_link=True):
     work = snap / "pending.json"
     work.write_text(json.dumps(meta, ensure_ascii=False, indent=2))
     changed = []
+    probe_script = doctor_script or (SK / "scripts/sd.py")
     try:
         for (p, before, after), record in zip(edits, meta):
             need(readback(p) == before, f"检测到并发写入，停止修改 {p}")
@@ -288,7 +290,7 @@ def commit(edits, check_link=True):
             need(readback(p) == after, f"写入复核失败 {p}")
         if check_link:
             need(LINK.samefile(SK), "Claude Code 链接未指向同一目录")
-        run(sys.executable, "-B", str(SK / "scripts/sd.py"), "doctor", cwd=HOME)
+        run(sys.executable, "-B", str(probe_script), "doctor", cwd=HOME)
         work.rename(snap / "active.json")
     except BaseException:
         for p, before, after, mode in reversed(changed):
@@ -348,39 +350,217 @@ def rollback():
     print("已恢复上次同步前的文件", index.parent)
 
 
-# 将本工具的 skill/ 目录以软链接方式挂载到单个目标项目，便于免全局安装直接试用。
-def link_project(target_dir):
+# 只读规划单项目挂载：预检全部父目录真实边界/类型/权限及排除文件，供预览与原子执行共享。
+def plan_link_project(target_dir):
     project = Path(target_dir).expanduser().resolve()
     need(project.is_dir(), f"目标项目目录不存在 {project}")
-    need(SOURCE.is_dir(), f"找不到技能源目录 {SOURCE}")
-    shared = project / ".agents/skills/spec-delivery"
-    claude = project / ".claude/skills/spec-delivery"
-    pairs = [
-        (shared, str(SOURCE)),
-        (claude, os.path.relpath(shared, claude.parent)),
+    need(SOURCE.is_dir() and SOURCE.resolve() == SOURCE, f"找不到有效技能源目录 {SOURCE}")
+    source_real = SOURCE.resolve()
+    rel_paths = (".agents/skills/spec-delivery", ".claude/skills/spec-delivery")
+    shared = project / rel_paths[0]
+    targets = [
+        (rel_paths[0], shared, str(source_real)),
+        (rel_paths[1], project / rel_paths[1], os.path.relpath(shared, (project / rel_paths[1]).parent)),
     ]
-    for dest, raw_target in pairs:
+    dirs_to_create = []
+    seen_dirs = set()
+    links = []
+    for rel, dest, raw_target in targets:
+        parts = Path(rel).parts
+        cur = project
+        deepest = project
+        for part in parts[:-1]:
+            cur = cur / part
+            need(not cur.is_symlink(), f"拒绝通过符号链接父目录挂载 {cur}")
+            if cur.exists() or cur.is_symlink():
+                need(cur.is_dir(), f"父路径不是目录，无法挂载 {cur}")
+                need(cur.resolve().is_relative_to(project), f"父目录越出项目边界 {cur}")
+                deepest = cur
+            else:
+                if cur not in seen_dirs:
+                    dirs_to_create.append(cur)
+                    seen_dirs.add(cur)
+        need(os.access(deepest, os.W_OK | os.X_OK), f"目录缺少写入权限 {deepest}")
         if dest.is_symlink():
+            try:
+                resolved = dest.resolve()
+            except OSError:
+                resolved = None
             need(
-                dest.resolve() == SOURCE.resolve(),
-                f"保留已有同名软链接（指向其他位置） {dest}",
+                resolved == source_real,
+                f"保留已有同名软链接（指向其他位置或悬空） {dest}",
             )
-            print("已挂载", dest)
-            continue
-        need(not dest.exists(), f"保留已有同名文件或目录 {dest}")
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.symlink_to(raw_target, target_is_directory=True)
-        print("挂载", dest, "->", raw_target)
+            links.append((dest, raw_target, True))
+        elif dest.exists():
+            raise ValueError(f"保留已有同名文件或目录 {dest}")
+        else:
+            links.append((dest, raw_target, False))
+    exclude_edit = None
+    subdir_hint = None
+    top_proc = subprocess.run(
+        ["git", "-C", str(project), "rev-parse", "--show-toplevel"],
+        text=True,
+        capture_output=True,
+        timeout=30,
+    )
+    if top_proc.returncode == 0:
+        toplevel = Path(top_proc.stdout.strip()).resolve()
+        tracked_proc = subprocess.run(
+            ["git", "-C", str(project), "ls-files", "--", *rel_paths],
+            text=True,
+            capture_output=True,
+            timeout=30,
+        )
+        need(
+            not tracked_proc.stdout.strip(),
+            f"检测到已跟踪的同名技能路径，拒绝挂载：{tracked_proc.stdout.strip()}",
+        )
+        unignored = [
+            rel
+            for rel in rel_paths
+            if subprocess.run(
+                ["git", "-C", str(project), "check-ignore", "-q", "--", rel],
+                capture_output=True,
+                timeout=30,
+            ).returncode
+            != 0
+        ]
+        if unignored:
+            if toplevel == project:
+                ex_proc = subprocess.run(
+                    ["git", "-C", str(project), "rev-parse", "--git-path", "info/exclude"],
+                    text=True,
+                    capture_output=True,
+                    timeout=30,
+                )
+                need(ex_proc.returncode == 0, "无法定位 .git/info/exclude")
+                common_proc = subprocess.run(
+                    ["git", "-C", str(project), "rev-parse", "--git-common-dir"],
+                    text=True,
+                    capture_output=True,
+                    timeout=30,
+                )
+                need(common_proc.returncode == 0, "无法定位 Git 公共目录")
+                common_dir = Path(common_proc.stdout.strip())
+                if not common_dir.is_absolute():
+                    common_dir = (project / common_dir).resolve()
+                else:
+                    common_dir = common_dir.resolve()
+                ex_path = Path(ex_proc.stdout.strip())
+                if not ex_path.is_absolute():
+                    ex_path = project / ex_path
+                need(not ex_path.is_symlink(), f"拒绝改写符号链接排除文件 {ex_path}")
+                need(not ex_path.exists() or ex_path.is_file(), f"排除路径不是普通文件 {ex_path}")
+                need(ex_path.parent.resolve().is_relative_to(common_dir), f"排除路径越出 Git 目录 {ex_path}")
+                parent_probe = ex_path.parent if ex_path.parent.exists() else common_dir
+                need(os.access(parent_probe, os.W_OK | os.X_OK), f"排除目录缺少写入权限 {parent_probe}")
+                old_bytes = ex_path.read_bytes() if ex_path.is_file() else None
+                old_ex = old_bytes.decode("utf-8") if old_bytes is not None else ""
+                block = "# >>> spec-delivery-project\n" + "\n".join(rel_paths) + "\n# <<< spec-delivery-project\n"
+                new_ex = splice(old_ex, "# >>> spec-delivery-project", "# <<< spec-delivery-project", block)
+                new_bytes = new_ex.encode("utf-8")
+                if old_bytes != new_bytes:
+                    exclude_edit = (ex_path, old_bytes, new_bytes)
+            else:
+                rel_prefix = project.relative_to(toplevel).as_posix()
+                subdir_hint = [f"{rel_prefix}/{rel}" for rel in unignored]
+    return dict(
+        project=project,
+        dirs_to_create=dirs_to_create,
+        links=links,
+        exclude_edit=exclude_edit,
+        subdir_hint=subdir_hint,
+    )
+
+
+def _atomic_write_bytes(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp, path)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+
+
+def apply_link_project(plan, dry_run=False):
+    exclude_edit = plan["exclude_edit"]
+    subdir_hint = plan["subdir_hint"]
+    if subdir_hint:
+        print(
+            "提示：目标目录是 Git 子目录，请手动将以下相对路径加入仓库 .git/info/exclude："
+            + ", ".join(subdir_hint)
+        )
+    if dry_run:
+        if exclude_edit is not None:
+            print("预览写入本地排除", exclude_edit[0])
+        for dest, raw_target, already in plan["links"]:
+            if already:
+                print("已挂载", dest)
+            else:
+                print("预览挂载", dest, "->", raw_target)
+        print("仅预览，未改文件")
+        return
+    created_links = []
+    created_dirs = []
+    exclude_written = None
+    try:
+        if exclude_edit is not None:
+            ex_path, old_bytes, new_bytes = exclude_edit
+            _atomic_write_bytes(ex_path, new_bytes)
+            exclude_written = (ex_path, old_bytes)
+            print("已写入本地排除", ex_path)
+        for d in plan["dirs_to_create"]:
+            if not d.exists():
+                d.mkdir()
+                created_dirs.append(d)
+        for dest, raw_target, already in plan["links"]:
+            if already:
+                print("已挂载", dest)
+                continue
+            dest.symlink_to(raw_target, target_is_directory=True)
+            created_links.append(dest)
+            print("挂载", dest, "->", raw_target)
+    except BaseException:
+        for link in reversed(created_links):
+            if link.is_symlink():
+                link.unlink(missing_ok=True)
+        for d in reversed(created_dirs):
+            if d.is_dir() and not d.is_symlink():
+                try:
+                    d.rmdir()
+                except OSError:
+                    pass
+        if exclude_written is not None:
+            ex_path, old_bytes = exclude_written
+            try:
+                if old_bytes is None:
+                    ex_path.unlink(missing_ok=True)
+                else:
+                    _atomic_write_bytes(ex_path, old_bytes)
+            except OSError:
+                pass
+        raise
     print("提示：项目级挂载不修改全局路由或插件自动发现规则。全局安装请运行 python3 -B manage.py --sync")
+
+
+# 将本工具的 skill/ 目录以软链接方式挂载到单个目标项目，便于免全局安装直接试用。
+def link_project(target_dir, dry_run=False):
+    plan = plan_link_project(target_dir)
+    apply_link_project(plan, dry_run=dry_run)
 
 
 # 管理端命令。先处理只读查询与回滚，再计算同步差异。预览和检查均在提交前退出。
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     actions = ap.add_mutually_exclusive_group()
-    for key in ["list", "check", "dry-run", "sync", "rollback", "update-grilling"]:
+    for key in ["list", "check", "sync", "rollback", "update-grilling"]:
         actions.add_argument("--" + key, action="store_true")
     actions.add_argument("--link-project", metavar="PATH", help="将 skill/ 软链挂载到目标项目")
+    ap.add_argument("--dry-run", action="store_true", help="仅预览变更，不写入文件")
     ap.add_argument(
         "--clients",
         metavar="LIST",
@@ -388,8 +568,36 @@ def main():
     )
     ap.add_argument("--offline", action="store_true")
     args = ap.parse_args()
+    if args.dry_run and (args.sync or args.rollback or args.check or args.list):
+        raise ValueError("--dry-run 不能与 --sync、--rollback、--check 或 --list 同时使用")
     if args.link_project:
-        link_project(args.link_project)
+        link_project(args.link_project, dry_run=args.dry_run)
+        return
+    saved = {}
+    for f in journal():
+        for m in json.loads(f.read_text()):
+            saved[Path(m["path"])] = m["new"]
+    if args.update_grilling:
+        need(not args.offline, "离线模式不能更新 grilling")
+        need(not args.clients, "--update-grilling 只更新私有 grilling 副本，不修改客户端配置")
+        g_path, g_status, g_warning = grilling_status()
+        if g_status == "source_error":
+            raise ValueError(g_warning)
+        need(g_path is None or g_path.resolve() == GRILL.resolve(), "请使用原安装渠道更新现有 grilling")
+        data = fetch_grill()
+        before = readback(GRILL)
+        if before == data:
+            print("私有 grilling 已是最新，无需写入")
+            return
+        if before is not None:
+            need(stamp(before) == saved.get(GRILL), f"保留已有同名文件或手动修改 {GRILL}")
+        print("已核对 grilling 格式，内容摘要", sha(data))
+        print("新增" if before is None else "更新", GRILL)
+        if args.dry_run:
+            print("仅预览，未改文件")
+            return
+        probe = (SK if (SK / "scripts/sd.py").is_file() else SOURCE) / "scripts/sd.py"
+        commit([(GRILL, before, data)], check_link=False, doctor_script=probe)
         return
     explicit_clients = parse_clients(args.clients)
     selected = selected_clients(explicit_clients)
@@ -422,10 +630,6 @@ def main():
     report = doctor()
     print("上游方法请通过原安装渠道维护。首次启用、更新后需在实际客户端检查启动注入、Plan 模式及身份认证。")
     print("兼容性", json.dumps(report, ensure_ascii=False))
-    saved = {}
-    for f in journal():
-        for m in json.loads(f.read_text()):
-            saved[Path(m["path"])] = m["new"]
     changes = []
 
     # 将预期内容与当前值比较，只收集差异。受保护文件须匹配历史快照或已知旧版，避免丢失本地修改。
@@ -468,26 +672,23 @@ def main():
     if explicit_clients is not None:
         propose(CLIENTS_PREF, (json.dumps(selected, ensure_ascii=False) + "\n").encode())
     propose(MANAGER, MYSELF.read_bytes(), True)
-    if not report["grilling"] or args.update_grilling:
-        if args.update_grilling:
-            need(not args.offline, "离线模式不能更新 grilling")
-            need(only_native("grilling") in (None, GRILL.resolve()), "请使用原安装渠道更新现有 grilling")
-        if args.check or args.dry_run or args.offline or not (args.sync or args.update_grilling):
+    if report["grillingStatus"] == "missing":
+        if args.check or args.dry_run or args.offline or not args.sync:
             print("缺少可选的 grilling。在线同步会获取上游正文，离线使用内置澄清规则")
         else:
             try:
                 data = fetch_grill()
             except (OSError, ValueError) as e:
-                if args.update_grilling:
-                    raise
                 print("未获取 grilling，将使用简短澄清。请稍后重试 --sync。", str(e)[:120])
             else:
                 propose(GRILL, data, True)
                 print("已核对 grilling 格式，内容摘要", sha(data))
+    elif report["grillingStatus"] in ("format_error", "source_error"):
+        print("可选 grilling 已降级停用，不影响核心交付：", report.get("grillingWarning", ""))
     print("目标客户端", ", ".join(selected))
     for p, before, after in changes:
         print("新增" if before is None else "更新", p)
-    if args.check or args.dry_run or not (args.sync or args.update_grilling):
+    if args.check or args.dry_run or not args.sync:
         if args.check and changes:
             sys.exit("有待同步的配置。运行 --sync 后再检查")
         print("管理范围内的配置与原生脚本检查通过" if args.check else "仅预览，未改文件")

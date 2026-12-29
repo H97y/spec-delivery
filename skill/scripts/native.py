@@ -119,13 +119,37 @@ def sp_root():
     return base / "skills", version(data["version"], (7, 1, 0)), provider
 
 
+def grilling_status():
+    """探测可选 grilling，区分缺失、格式不兼容、来源异常与可用，避免可选方法阻断核心流程。"""
+    paths = [d / "grilling" / "SKILL.md" for d in PUBLIC] + [GRILL]
+    for p in paths:
+        if not p.exists() and not p.is_symlink():
+            continue
+        if p.is_symlink() and not p.exists():
+            return p, "source_error", f"grilling 来源异常（悬空软链）: {p}"
+        if not p.is_file():
+            return p, "source_error", f"grilling 来源异常（不是普通文件）: {p}"
+        try:
+            header(p, "grilling")
+        except (OSError, UnicodeDecodeError) as e:
+            return p, "source_error", f"grilling 来源不可读: {p} ({e})"
+        except ValueError as e:
+            return p, "format_error", str(e)
+        return p.resolve(), "ok", None
+    return None, "missing", None
+
+
 # 按共享目录、Claude、Codex 的顺序查找。grilling 的私有下载副本最后使用，避免抢占用户安装。
 def only_native(name):
     need(re.fullmatch(r"openspec(?:-[a-z0-9-]+)?|grilling", name), "未知技能")
-    paths = [d / name / "SKILL.md" for d in PUBLIC]
     if name == "grilling":
-        paths.append(GRILL)
-    for p in paths:
+        path, status, warning = grilling_status()
+        if status == "ok":
+            return path
+        if status == "missing":
+            return None
+        raise ValueError(warning)
+    for p in [d / name / "SKILL.md" for d in PUBLIC]:
         if p.is_file():
             header(p, name)
             return p.resolve()
@@ -206,10 +230,13 @@ def controller():
 def fingerprint():
     root, sp, provider = optional_plugin()
     files = {}
-    for name in ("openspec", "openspec-archive-change", "openspec-sync-specs", "grilling"):
+    for name in ("openspec", "openspec-archive-change", "openspec-sync-specs"):
         path = only_native(name)
         if path:
             files[name] = sha(path.read_bytes())
+    g_path, g_status, _ = grilling_status()
+    if g_status == "ok" and g_path is not None:
+        files["grilling"] = sha(g_path.read_bytes())
     if root:
         for name in CORE:
             path = root / name / "SKILL.md"
@@ -268,13 +295,29 @@ def doctor():
         context = json.loads(run("openspec", "list", "--json"))
         need(Path(context["root"]["path"]).resolve() == Path.cwd(), "当前 OpenSpec 根不一致")
         result["project"] = dict(root=str(Path.cwd()), active=len(context["changes"]))
+    _, g_status, g_warning = grilling_status()
+    if g_warning:
+        result["grillingWarning"] = g_warning
+    has_sync = "openspec-sync-specs" in result["methods"]
+    has_swift = sys.platform == "darwin" and bool(shutil.which("swift"))
+    impl_cap = (
+        "ok"
+        if root
+        else ("degraded(Superpowers 不可用，使用内置流程)" if result.get("superpowersWarning") else "ok(内置流程)")
+    )
     result.update(
         grilling="grilling" in result["methods"],
+        grillingStatus=g_status,
         planning="ok",
-        sync="openspec-sync-specs" in result["methods"],
-        approval="需实测系统认证"
-        if sys.platform == "darwin" and shutil.which("swift")
-        else "无本机审批端，只可等待",
+        sync=has_sync,
+        approval="需实测系统认证" if has_swift else "无本机审批端，只可等待",
+        capabilities=dict(
+            planning="ok",
+            implement=impl_cap,
+            sync="ok" if has_sync else "blocked(缺少 openspec-sync-specs)",
+            approval="needs_manual_verify(macOS)" if has_swift else "blocked(无本机审批端)",
+            archive="ok" if has_sync else "blocked(缺少 openspec-sync-specs，预览同步指引不可用)",
+        ),
         clients={
             str(p): p.is_file() and "spec-delivery:start" in p.read_text()
             for p in (CLAUDE / "CLAUDE.md", CODEX / "AGENTS.md", GEMINI / "AGENTS.md")

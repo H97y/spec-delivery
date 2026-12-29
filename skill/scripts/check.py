@@ -9,6 +9,12 @@ import subprocess
 from pathlib import Path
 
 ROOT = Path.cwd()
+AC_RE = re.compile(r"(?<![A-Za-z0-9_-])AC-[0-9]+(?![A-Za-z0-9_-])")
+
+
+def extract_ac_refs(text):
+    """提取任务描述中的 AC 编号，统一使用 ASCII 边界以兼容中文紧邻和中文标点。"""
+    return list(dict.fromkeys(AC_RE.findall(text)))
 
 
 def require(ok, message):
@@ -94,7 +100,7 @@ def scenarios(change):
 # 归一化后的任务表用于计划摘要，原始字节留给 sd.py 精确回写。
 def tasks(plan, raw, state, expected):
     lines = raw.decode("utf-8").splitlines(keepends=True)
-    mapping, used, ids, marks = {}, set(), set(), {}
+    mapping, used, ids, marks, task_scenarios = {}, set(), set(), {}, {}
     require("## Global Constraints" in raw.decode().splitlines(), "任务表缺少全局约束")
     heading = None
     for number, line in enumerate(lines, 1):
@@ -124,8 +130,9 @@ def tasks(plan, raw, state, expected):
             "任务编号必须递增",
         )
         ids.add(key)
-        refs = set(re.findall(r"(?<![A-Za-z0-9_-])AC-\d+(?![A-Za-z0-9_-])", box[2]))
+        refs = extract_ac_refs(box[2])
         require(refs, f"任务 {key} 缺少 AC 引用")
+        task_scenarios[key] = refs
         used.update(refs)
         marks[number] = (box[2].strip(), box[1] != " ")
         # 只归一化进度，保留原始换行。
@@ -154,7 +161,7 @@ def tasks(plan, raw, state, expected):
         == (len(marks), count, len(marks) - count),
         "CLI 进度与任务表不一致",
     )
-    return "".join(lines).encode("utf-8"), count, len(marks)
+    return "".join(lines).encode("utf-8"), count, len(marks), sorted(mapping), task_scenarios
 
 
 # 只接收本地 spec-driven 变更。严格校验后，把增量、配置、受影响主规格和额外依赖纳入摘要。
@@ -206,7 +213,7 @@ def check(a):
         require(path.is_file() or cap in caps - set(a.also), f"依赖主规格缺失 {cap}")
         files[path] = path.read_bytes() if path.is_file() else None
     plan = folder / "tasks.md"
-    normalized, done, total = tasks(plan, files[plan], state, rows)
+    normalized, done, total, ac_ids, task_scenarios = tasks(plan, files[plan], state, rows)
     manifest = []
     for path in sorted(files):
         data = normalized if path == plan else files[path]
@@ -221,6 +228,8 @@ def check(a):
         done=done,
         total=total,
         coverage=len(rows),
+        scenarios=ac_ids,
+        task_scenarios=task_scenarios,
         capabilities=sorted(caps | set(a.also)),
         next_task=pending,
         tasks=state["tasks"],

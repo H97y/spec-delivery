@@ -9,6 +9,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import argparse
 import json
 import re
+import shlex
 import subprocess
 from types import SimpleNamespace
 from xml.etree import ElementTree
@@ -34,21 +35,28 @@ from state import (
     file_hash,
     git,
     instance_dir,
+    is_owner,
+    is_retired,
     load,
     lock,
     lookup,
     manifest,
     owner_display,
+    public_event,
     register,
     root_lock,
     scope,
     scope_key,
     session,
     tree,
+    unfinished_transactions,
     validate_scope,
     workspace,
+    worktree_lock,
     write,
 )
+
+READ_INLINE_LIMIT = 16000
 
 
 def folder(s):
@@ -204,7 +212,8 @@ def prepare_a(s):
     s["start"] = workspace(s)
     s["excludedAtA"] = manifest(s["exclude"])
     s["caps"] = info["capabilities"]
-    s["requirements"] = evidence.requirements(folder(s) / "tasks.md", s["tasks"])
+    s["scenarios"] = info["scenarios"]
+    s["requirements"] = evidence.requirements(folder(s) / "tasks.md", s["tasks"], info["task_scenarios"])
     evidence.begin_task(s)
 
 
@@ -255,9 +264,12 @@ def verify_progress(s):
         )
         if mark == "x":
             row = completed[i]
+            rev = row["review"]
             need(
                 row["task"] == number
-                and row["review"] in s["reviews"]
+                and rev in s["reviews"]
+                and file_hash(evidence.artifact(s, rev["id"], ".md")) == rev["digest"]
+                and file_hash(evidence.artifact(s, rev["package"]["id"], ".diff")) == rev["package"]["digest"]
                 and row["tests"]
                 and all(
                     r in s["evidence"]
@@ -265,6 +277,15 @@ def verify_progress(s):
                     and not r["red"]
                     and not r["issues"]
                     and file_hash(evidence.artifact(s, r["id"], ".log")) == r["digest"]
+                    and all(
+                        file_hash(
+                            instance_dir(s)
+                            / "evidence"
+                            / (r["id"] + "-" + rep["digest"] + Path(rep["path"]).suffix)
+                        )
+                        == rep["digest"]
+                        for rep in r["reports"]
+                    )
                     for r in row["tests"]
                 ),
                 "已完成任务缺少证据 " + number,
@@ -313,14 +334,14 @@ def takeover(s, applicant):
 
 
 def owner(s):
-    need(s["owner"] == session(), "当前会话没有执行权，先 claim 或交接")
+    need(is_owner(s, session()), "当前会话没有执行权，先 claim 或交接")
 
 
 def claim(s, args):
     who = session()
-    need(who not in s["retired"], "旧会话已失效，请使用新的会话 ID")
-    if s["owner"] == who:
-        return dict(owner=who, epoch=s["epoch"])
+    need(not is_retired(s, who), "旧会话已失效，请使用新的会话 ID")
+    if is_owner(s, who):
+        return dict(owner=owner_display(s), epoch=s["epoch"])
     if s["owner"]:
         body = takeover(s, who)
         if args.request_takeover:
@@ -331,8 +352,9 @@ def claim(s, args):
     s["owner"] = who
     s["client"] = client()
     s["epoch"] += 1
-    write(s, "交接执行权", owner=who, epoch=s["epoch"])
-    return dict(owner=who, epoch=s["epoch"])
+    masked = owner_display(s)
+    write(s, "交接执行权", owner=masked, epoch=s["epoch"])
+    return dict(owner=masked, epoch=s["epoch"])
 
 
 def inspect(s, uid):
@@ -367,7 +389,65 @@ def inspect(s, uid):
     return approval.display(s, uid, body, details)
 
 
-def guide(s):
+def _format_test_command(name, progress, rule):
+    parts = ["SD", "test", name, progress]
+    if rule.get("static"):
+        parts.append("--static")
+    if rule.get("timezone"):
+        parts.extend(["--timezone", rule["timezone"]])
+    for rep in rule.get("reports", []):
+        parts.extend(["--report", rep])
+    parts.append("--")
+    cmd_str = shlex.join(rule["command"])
+    full = shlex.join(parts) + " " + cmd_str
+    if len(full) > 512:
+        return f"SD next {name} --details --offset 0 --limit 1"
+    return full
+
+
+def _extract_headings(body):
+    headings = []
+    fence = None
+    for idx, line in enumerate(body.splitlines(), 1):
+        stripped = line.lstrip(" ")
+        indent = len(line) - len(stripped)
+        if fence is None:
+            m_f = indent <= 3 and re.match(r"^(`{3,}|~{3,})", stripped)
+            if m_f:
+                fence = (m_f.group(1)[0], len(m_f.group(1)))
+                continue
+            m_h = re.match(r"^(#{1,6})\s+(.+?)\s*$", line)
+            if m_h:
+                headings.append((idx, len(m_h.group(1)), m_h.group(2)))
+        else:
+            ch, count = fence
+            if indent <= 3 and re.match(rf"^{re.escape(ch)}{{{count},}}\s*$", stripped):
+                fence = None
+    return headings
+
+
+def _extract_section(body, query):
+    lines = body.splitlines()
+    headings = _extract_headings(body)
+    q = query.strip().lower()
+    matched = []
+    for i, (line_no, level, title) in enumerate(headings):
+        if q not in title.lower():
+            continue
+        end_line = len(lines)
+        for next_line, next_level, _ in headings[i + 1 :]:
+            if next_level <= level:
+                end_line = next_line - 1
+                break
+        matched.append("\n".join(lines[line_no - 1 : end_line]))
+    if not matched:
+        avail = "、".join(title for _, _, title in headings[:20]) or "无 Markdown 标题"
+        raise ValueError(f"未找到匹配章节 {query!r}；可用标题：{avail}")
+    return "\n\n".join(matched)
+
+
+def guide(s, details=False, offset=0, limit=20):
+    need(offset >= 0 and 1 <= limit <= 100, "--offset 须 >= 0 且 --limit 须在 1..100")
     name = s["id"]
     stage = s["stage"]
     who = current_session()
@@ -377,9 +457,9 @@ def guide(s):
         client=s["client"],
         stage=stage,
         owner=owner_display(s),
-        owned=bool(who and s["owner"] == who),
+        owned=bool(who and is_owner(s, who)),
         epoch=s["epoch"],
-        last=s["last"],
+        last=public_event(s.get("last")),
         progress=len(s["completed"]),
     )
     if stage == "ARCHIVED":
@@ -427,8 +507,11 @@ def guide(s):
             if status == "pending":
                 if gate == "A":
                     need(workspace(s) == s["start"], "待批 A 工作区变化")
+                approval_script = str(Path(__file__).resolve().with_name("Approval.swift"))
+                queue_argv = ["swift", approval_script]
                 result["next"] = "请用户打开审批队列"
-                result["queue"] = "swift " + str(Path(__file__).resolve().with_name("Approval.swift"))
+                result["queueArgv"] = queue_argv
+                result["queue"] = shlex.join(queue_argv)
                 result["request"] = s["requests"][gate]["request"]
                 return result
         if "B" in s["requests"]:
@@ -436,18 +519,67 @@ def guide(s):
         else:
             final = progress == "final"
             result.update(stage="VERIFYING" if final else "IMPLEMENTING", task=progress)
-            result["required"] = s["requirements"] if final else s["requirements"][progress]
-            current = workspace(s, True)
-            if not any(
-                r["task"] == progress
-                and not r["red"]
-                and not r["issues"]
-                and not r["static"]
-                and r["inputs"] == current
-                for r in s["evidence"]
-            ):
-                result["next"] = f"SD test {name} {progress} -- <命令>"
-            elif not any(r["task"] == progress and r["inputs"] == current for r in s["reviews"]):
+            ev = evidence.status(s, progress)
+            if ev["integrityIssues"]:
+                first_issue = ev["integrityIssues"][0]
+                result.update(
+                    blocked=True,
+                    reason=first_issue["message"],
+                    evidence=dict(
+                        state="corrupted",
+                        issueCount=len(ev["integrityIssues"]),
+                        firstIssue=first_issue,
+                    ),
+                    next=f"核对缺失或损坏的证据现场（禁止补造）；如需重验可执行 SD revise {name} A",
+                )
+                return result
+            total_checks = sum(
+                len(entry["checks"])
+                for num, entry in s["requirements"].items()
+                if progress in (num, "final")
+            )
+            missing_list = [dict(task=num, **rule) for num, rule in ev["missingChecks"]]
+            ev_summary = dict(
+                state=ev["state"],
+                requiredCount=total_checks,
+                satisfiedCount=max(0, total_checks - len(missing_list)),
+                missingCount=len(missing_list),
+                reviewOk=ev["reviewOk"],
+            )
+            if ev["missingScenarios"]:
+                ev_summary["missingScenarios"] = ev["missingScenarios"]
+            result["evidence"] = ev_summary
+            current = ev["inputs"]
+            if not ev["hasActualTest"] or missing_list or ev["missingScenarios"]:
+                if details:
+                    result["missing"] = missing_list[offset : offset + limit]
+                    result["pagination"] = dict(
+                        offset=offset,
+                        limit=limit,
+                        totalMissing=len(missing_list),
+                        hasMore=(offset + limit) < len(missing_list),
+                    )
+                    result["requiredCounts"] = {
+                        num: len(entry["checks"])
+                        for num, entry in s["requirements"].items()
+                        if progress in (num, "final")
+                    }
+                    result["next"] = (
+                        _format_test_command(name, progress, missing_list[0])
+                        if missing_list
+                        else f"SD test {name} {progress} -- <命令>"
+                    )
+                elif missing_list:
+                    first = missing_list[0]
+                    result["nextCheck"] = {
+                        k: v for k, v in first.items() if v not in (None, [], False) or k in ("task", "command")
+                    }
+                    result["next"] = _format_test_command(name, progress, first)
+                    if len(missing_list) > 1:
+                        result["detailsHint"] = f"SD next {name} --details --offset 0 --limit 20"
+                else:
+                    result["next"] = f"SD test {name} {progress} -- <命令>"
+            elif not ev["reviewOk"]:
                 package = s.get("package", {})
                 if package.get("inputs") == current and package["task"] == progress:
                     kind_hint = "independent" if s["mode"] == "sdd" else "<self或independent>"
@@ -464,17 +596,63 @@ def guide(s):
             elif "preview" not in s:
                 result["next"] = f"SD preview {name}"
             else:
-                result["next"] = f"SD request {name} B"
+                try:
+                    archive.preview(s)
+                except ValueError as e:
+                    result["previewReady"] = False
+                    result["previewReason"] = str(e)
+                    result["next"] = f"在隔离预览副本完成主规格合并或重跑 SD preview {name}"
+                else:
+                    result["previewReady"] = True
+                    result["next"] = f"SD request {name} B"
     return result
 
 
+def effective_stage(s):
+    """只读计算与 SD next 一致的实时阶段；漂移或校验失败时返回 (持久化阶段, False, 原因)。"""
+    try:
+        check_branch(s)
+        need(s["tools"]["controller"] == native.controller(), "关键校验器指纹变化")
+        return guide(s)["stage"], True, None
+    except ValueError as e:
+        return s["stage"], False, str(e)
+
+
 def revise(s, args):
-    need(s["stage"] not in ("ARCHIVING", "ARCHIVED"), "已开始的事务不能重置")
+    need(s["stage"] != "ARCHIVED", "已归档的变更不能重置")
+    if s["stage"] == "ARCHIVING":
+        archive.assert_untouched_transaction(s)
+        write(s, "退出未落盘归档事务", transaction=s.get("transaction"))
+        for k in ("transaction", "index", "archiveWrites"):
+            s.pop(k, None)
     gates = ("A", "B") if args.gate == "A" else ("B",)
     if args.gate == "B":
+        bad_opts = [
+            flag
+            for flag, active in (
+                ("--target", args.target),
+                ("--input", args.input),
+                ("--generated", args.generated),
+                ("--exclude", args.exclude),
+                ("--also", args.also),
+                ("--mode", args.mode),
+                ("--reset-scope", args.reset_scope),
+                ("--refresh-baseline", args.refresh_baseline),
+            )
+            if active
+        ]
+        need(
+            not bad_opts,
+            f"revise B 不支持修改范围、模式或基线参数（{', '.join(bad_opts)}）；请改用 SD revise {s['id']} A",
+        )
         need(execution(s) == "final", "不能跳过 A 或未完成任务")
     else:
-        archive.assert_unchanged(s)
+        if args.refresh_baseline:
+            refreshed = archive.refresh_protected_baseline(s)
+            if refreshed["changed"]:
+                write(s, "刷新受保护基线", sources=refreshed["sources"], paths=refreshed["paths"])
+        else:
+            archive.assert_unchanged(s)
         required = set()
         for gate in ("A", "B"):
             if gate in s["requests"] and approval.record(s, gate)[0] == "rescope":
@@ -628,12 +806,22 @@ def parser():
                 cmd.add_argument("change", nargs="?")
             else:
                 cmd.add_argument("change")
+        if op == "read":
+            cmd.add_argument("--full", action="store_true")
+            cmd.add_argument("--section")
+            cmd.add_argument("--offset", type=int)
+            cmd.add_argument("--limit", type=int)
+        if op == "next":
+            cmd.add_argument("--details", action="store_true")
+            cmd.add_argument("--offset", type=int, default=0)
+            cmd.add_argument("--limit", type=int, default=20)
         if op in ("new", "revise"):
             for key in ("target", "input", "generated", "exclude", "also"):
                 cmd.add_argument("--" + key, action="append", default=[])
             cmd.add_argument("--mode", choices=["inline", "sdd"], default="inline" if op == "new" else None)
         if op == "revise":
             cmd.add_argument("--reset-scope", action="store_true")
+            cmd.add_argument("--refresh-baseline", action="store_true")
         if op in ("request", "revise"):
             cmd.add_argument("gate", choices=["A", "B"])
         if op == "claim":
@@ -672,25 +860,89 @@ def main():
         if op == "read":
             context = lookup(args.change) if args.change else None
             need(not args.change or context, "此变更未登记")
-            stage = context["stage"] if context else "只读"
-            print(
-                f"当前阶段 {stage}。仅采用本阶段方法，权限以项目及用户授权为准。\\n禁止擅自建 worktree、提交、删除执行证据或自动收尾。\\n合并规格只在隔离副本。完成后返回 SD next。".replace(
-                    "\\n", "\n"
+            if context:
+                stage, verified, reason = effective_stage(context)
+                header_line = (
+                    f"当前阶段 {stage}。仅采用本阶段方法，权限以项目及用户授权为准。"
+                    if verified
+                    else f"当前阶段 未核实（持久化阶段 {stage}；{reason}）。仅作只读参考，权限以项目及用户授权为准。"
                 )
+            else:
+                header_line = "当前阶段 只读。仅采用本阶段方法，权限以项目及用户授权为准。"
+            prefix = (
+                header_line
+                + "\n禁止擅自建 worktree、提交、删除执行证据或自动收尾。\n合并规格只在隔离副本。完成后返回 SD next。"
             )
-            print(body)
+            print(prefix)
+            if args.section:
+                print(_extract_section(body, args.section))
+            elif args.offset is not None or args.limit is not None:
+                start = args.offset if args.offset is not None else 0
+                span = args.limit if args.limit is not None else 8000
+                need(start >= 0 and span >= 1, "--offset 须 >= 0 且 --limit 须 >= 1")
+                end = min(len(body), start + span)
+                print(body[start:end])
+                if end < len(body):
+                    print(
+                        f"\n[已显示字符 {start}..{end} / {len(body)}；继续读取：SD read {args.skill} --offset {end} --limit {span}]"
+                    )
+                else:
+                    print(f"\n[已显示字符 {start}..{end} / {len(body)}（已到末尾）]")
+            elif args.full or len(body) <= READ_INLINE_LIMIT:
+                print(body)
+            else:
+                byte_len = len(body.encode("utf-8"))
+                line_len = len(body.splitlines())
+                headings = _extract_headings(body)
+                print(
+                    f"[正文较大：{len(body)} 字符 / {byte_len} 字节 / {line_len} 行，未直接全部输出以免挤占上下文]"
+                )
+                if headings:
+                    print("目录（最多显示前 30 条）：")
+                    for _, level, title in headings[:30]:
+                        print("  " * (level - 1) + f"- {title}")
+                print(
+                    f"按需读取：SD read {args.skill} --section <标题关键词> | "
+                    f"SD read {args.skill} --offset 0 --limit 8000 | "
+                    f"SD read {args.skill} --full | SD path {args.skill}"
+                )
         return
     if op == "audit":
         return audit.check(args)
     if op == "hook":
         return audit.hook(args.install)
+    if op == "next":
+        current_session()
     if op == "next" and not args.change:
-        candidates = [r["name"] for r in check.openspec("list")["changes"]]
+        active_list = [r["name"] for r in check.openspec("list")["changes"]]
+        archiving_list = unfinished_transactions()
+        candidates = sorted(set(active_list) | set(archiving_list))
         if len(candidates) != 1:
-            return dict(active=candidates, next="SD next ID" if candidates else "SD new ID")
+            if archiving_list:
+                owners = {}
+                for cid in archiving_list:
+                    inst = lookup(cid)
+                    if inst:
+                        owners[cid] = dict(owner=owner_display(inst), owned=is_owner(inst))
+                if len(archiving_list) == 1:
+                    only = archiving_list[0]
+                    hint = (
+                        f"SD archive {only}"
+                        if owners.get(only, {}).get("owned")
+                        else f"SD next {only}"
+                    )
+                else:
+                    hint = "SD next ID"
+                return dict(
+                    active=active_list,
+                    archiving=archiving_list,
+                    archivingOwners=owners,
+                    next=hint,
+                )
+            return dict(active=active_list, next="SD next ID" if active_list else "SD new ID")
         args.change = candidates[0]
     if op == "new":
-        with lock(root_lock() / "registration"):
+        with lock(worktree_lock(), shared=False):
             return new(args)
     s = lookup(args.change)
     need(s, "未登记此工作区、分支和变更实例。禁止补造历史")
@@ -701,7 +953,7 @@ def main():
     if op == "next":
         try:
             need(s["tools"]["controller"] == native.controller(), "关键校验器指纹变化")
-            result = guide(s)
+            result = guide(s, details=args.details, offset=args.offset, limit=args.limit)
         except ValueError as e:
             who = current_session()
             result = dict(
@@ -709,23 +961,47 @@ def main():
                 reason=str(e),
                 stage=s["stage"],
                 owner=owner_display(s),
-                owned=bool(who and s["owner"] == who),
+                owned=bool(who and is_owner(s, who)),
                 next="核对审批来源、差异和执行环境",
             )
-            if s["stage"] not in ("ARCHIVING", "ARCHIVED") and "A" in s["requests"]:
-                try:
-                    approval.require(s, "A", a_body(s))
-                except ValueError:
+            if s["stage"] == "ARCHIVING":
+                if archive.is_untouched_transaction(s):
                     result.update(
-                        stage="DRAFT", next=f"核对规划和审批，需要修订时执行 SD revise {s['id']} A"
+                        untouchedTransaction=True,
+                        next=f"SD revise {s['id']} B",
                     )
                 else:
-                    if "B" in s["requests"]:
+                    result.update(
+                        untouchedTransaction=False,
+                        next=f"保持现场禁止重置，核对后执行 SD archive {s['id']}",
+                    )
+            elif s["stage"] not in ("ARCHIVING", "ARCHIVED"):
+                refresh_info = archive.can_refresh_protected_baseline(s)
+                if refresh_info is not None:
+                    paths = refresh_info["paths"]
+                    result.update(
+                        refreshable=True,
+                        approvedSources=refresh_info["sources"],
+                        changedProtectedCount=len(paths),
+                        changedProtected=paths[args.offset : args.offset + args.limit]
+                        if args.details
+                        else paths[:10],
+                        next=f"SD revise {s['id']} A --refresh-baseline",
+                    )
+                elif "A" in s["requests"]:
+                    try:
+                        approval.require(s, "A", a_body(s))
+                    except ValueError:
                         result.update(
-                            stage="VERIFYING", next=f"核对候选，需要复验时执行 SD revise {s['id']} B"
+                            stage="DRAFT", next=f"核对规划和审批，需要修订时执行 SD revise {s['id']} A"
                         )
+                    else:
+                        if "B" in s["requests"]:
+                            result.update(
+                                stage="VERIFYING", next=f"核对候选，需要复验时执行 SD revise {s['id']} B"
+                            )
             return result
-        if s["stage"] != "ARCHIVED" and (not s["owner"] or s["owner"] != current_session()):
+        if s["stage"] != "ARCHIVED" and (not s["owner"] or not is_owner(s, current_session())):
             result.update(next="SD claim " + s["id"])
             if s["owner"]:
                 result["conflict"] = (
@@ -734,28 +1010,29 @@ def main():
                 if "takeover" in s["requests"]:
                     result["takeover"] = s["requests"]["takeover"]["request"]
         return result
-    with lock(instance_dir(s)):
-        need(lookup(args.change) == s, "并发状态变化，请重新查询")
-        if op != "claim":
-            owner(s)
-        tools = native.fingerprint()
-        if tools != s.get("tools"):
-            need(s["tools"]["controller"] == tools["controller"], "关键校验器指纹变化，暂停核查安装包")
-            native.doctor()
-            old = s.get("tools")
-            s["tools"] = tools
-            write(s, "工具探测", before=old, after=tools)
-        if op != "claim":
-            # 只有受控写操作记录新观察到的决定。查询不写状态，决策始终回查原件。
-            for gate, req in s["requests"].items():
-                if gate == "takeover":
-                    continue
-                status, _ = approval.record(s, gate)
-                observed = s.setdefault("observed", {})
-                if status != "pending" and observed.get(req["request"]) != status:
-                    observed[req["request"]] = status
-                    write(s, "复核决定", request=req["request"], decision=status)
-        return dispatch(s, args, argv)
+    with lock(worktree_lock(), shared=(op != "archive")):
+        with lock(instance_dir(s)):
+            need(lookup(args.change) == s, "并发状态变化，请重新查询")
+            if op != "claim":
+                owner(s)
+            tools = native.fingerprint()
+            if tools != s.get("tools"):
+                need(s["tools"]["controller"] == tools["controller"], "关键校验器指纹变化，暂停核查安装包")
+                native.doctor()
+                old = s.get("tools")
+                s["tools"] = tools
+                write(s, "工具探测", before=old, after=tools)
+            if op != "claim":
+                # 只有受控写操作记录新观察到的决定。查询不写状态，决策始终回查原件。
+                for gate, req in s["requests"].items():
+                    if gate == "takeover":
+                        continue
+                    status, _ = approval.record(s, gate)
+                    observed = s.setdefault("observed", {})
+                    if status != "pending" and observed.get(req["request"]) != status:
+                        observed[req["request"]] = status
+                        write(s, "复核决定", request=req["request"], decision=status)
+            return dispatch(s, args, argv)
 
 
 if __name__ == "__main__":

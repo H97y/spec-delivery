@@ -1,8 +1,8 @@
 # spec-delivery 维护手册
 
-[项目主页](README.md) · [实施方案与 T01–T22（仅本地）](iterations/2026-12-28-approval-and-archive/proposal/README.md) · [历次审查（仅本地）](iterations/2026-12-28-approval-and-archive/reviews/README.md) · [技能入口](skill/SKILL.md) · [规划模板](skill/references/plan.md) · [执行与接续](skill/references/run.md)
+[项目主页](README.md) · [技能入口](skill/SKILL.md) · [规划模板](skill/references/plan.md) · [执行与接续](skill/references/run.md)
 
-> 注：`iterations/` 已在 `.gitignore` 中忽略，仅保留本地追溯，不随远端 GitHub 仓库分发。
+> 注：若本地存在 `iterations/` 目录，它仅用于保留私有过程记录（已在 `.gitignore` 中忽略，不随仓库分发）。发布前验收对照表以本手册下方「验收对照与已知限制」为准。
 
 仓库保存候选版本。只有显式部署才会改变当前用户的交付入口。共享安装会影响本机其他使用该入口的项目。
 
@@ -52,7 +52,7 @@ swiftc -typecheck skill/scripts/Approval.swift
 )
 ```
 
-真实验收可用 `bash tests/prepare_acceptance.sh` 新建临时 HOME 和独立仓库。脚本输出待审编号和打开队列的命令，不写审批决定。使用输出中的 HOME 和 PATH，工作目录切到该临时目录下的 `repo/`，避免混入全局安装。在队列命令末尾加 `--check 请求编号` 可只读复算两次审阅内容并探测认证能力。按[验收表](iterations/2026-12-28-approval-and-archive/proposal/README.md#8-验收用例)逐项记录实际结果、失败和日志位置。至少要实测以下路径。
+真实验收可用 `bash tests/prepare_acceptance.sh` 新建临时 HOME 和独立仓库。脚本输出待审编号和打开队列的命令，不写审批决定。使用输出中的 HOME 和 PATH，工作目录切到该临时目录下的 `repo/`，避免混入全局安装。在队列命令末尾加 `--check 请求编号` 可只读复算两次审阅内容并探测认证能力。按下方「验收对照与已知限制」逐项记录实际结果、失败和日志位置。至少要实测以下路径。
 
 1. 用户在 macOS 桌面运行 `swift "$HOME/.agents/skills/spec-delivery/scripts/Approval.swift"`。核对仓库、请求编号、版本、范围和差异。取消后从队列重开同一编号，测试拒绝、撤回、认证失败、重复请求和崩溃接管。
 2. 在 Claude Code、Codex、Antigravity 的新会话中核对入口、启动注入、Plan 模式、`/grill-me` 和自动发现。用各自的会话标识，通过 `release`、`claim` 和 `next` 接续同一变更。核实 A、任务进度及 B 候选均一致。
@@ -78,3 +78,16 @@ python3 -B manage.py --sync --offline
 
 - 接续先用 `SD next ID`。待审保留原编号。审批端缺记录时先核实来源。候选变化按影响执行 `SD revise ID B` 或 `SD revise ID A`。已进入归档事务时核对工作区及收据，再以 `SD archive ID` 恢复。不要删除状态、改写勾选或手工补档。
 - 如需撤销最近一次安装，运行 `python3 -B "$HOME/.local/share/spec-delivery/manage.py" --rollback`。管理器逐文件比对备份和当前内容，保留审批、事务和证据。用户后续修改、协议不兼容或在途任务会阻断相关操作。核实提示的私有备份、`pending.json` 和磁盘现场后再处理，禁止整目录覆盖。
+
+## 验收对照与已知限制
+
+下表脱敏汇总公开承诺对应的自动化用例、仍需人工实测的项以及本地方案的防护边界。
+
+| 维度 / 编号 | 核心承诺 | 自动化覆盖（`tests/test_delivery.py`） | 人工验收 / 已知限制 |
+| --- | --- | --- | --- |
+| 审批门禁（T01–T05, T15） | 禁止自批、篡改缓存、重放或跨项目复用；取消保留原编号；带空格路径 `queue` 安全引用 | `test_T01_T02_T03_T04_T05_T07_T15`、`test_round2_p2_2_quoted_approval_queue` | 真实 Touch ID/密码对话框、取消重开与认证失败须在 macOS 桌面实测 |
+| 执行权与脱敏（T06, T13） | 来源+客户端+会话 ID 隔离、冲突诊断、事件白名单脱敏、旧记录安全迁移、崩溃接管 | `test_T06_T13_switch`、`test_T13_changed_owner`、会话与脱敏回归、`test_round2_p2_1_session_source_isolation_and_legacy` | 三端真实启动注入与跨客户端自然交接须在新会话实测 |
+| 规划与范围（T08, T10, T19） | 中文/多编号 AC 一致、禁止提前改主规格、`revise B` 拒改范围、`next` 有界输出与门禁一致 | `test_T08_T10_T12`、`test_T10_proof_and_order`、`test_T19_scope`、规划与 `revise B` 回归、`test_round2_p2_3_next_gate_consistency_and_archiving_owner`、`test_round2_p2_4_bounded_output_and_doctor_matrix` | 外部 store 与非 `spec-driven` schema 仅只读报告 |
+| 测试与覆盖（T14, T23–T25） | `final` 须由报告类或文件证明覆盖；多批次零用例/全跳过/失败阻断，多通过批次标人工复核 | `test_T14_T23_T24_T25`、`test_T14_requirements`、`final` 覆盖与零用例回归、`test_round2_p1_1_multibatch_runner_parsing` | 自定义非标准脚本仍由用户在 Gate B 填写人工核对依据 |
+| 归档、预检与审计（T09, T11, T16, T20） | 工作树统一锁顺序、写前全仓预检与二次核验、零落盘事务可安全退出、主规格缺件与暂存审计 | `test_T09_T20_T25`、`test_T11_audit`、`test_T16_recovery`、`test_T16_moved`、并行与审计回归、`test_round2_p1_2_archive_race_and_untouched_exit` | 同 UID 恶意进程主动篡改记录或跳过本地 Git 钩子不在本地方案防护边界内 |
+| 安装与可选依赖（T17, T21, T22） | 严格参数解析、父级软链拦截、排除规则与挂载原子回滚、独立 `--update-grilling`、`doctor` 能力矩阵 | `test_T17_T21_integrity`、`test_T22_clients`、安装预览与降级回归、`test_round2_p1_3_link_project_boundary_and_atomicity`、`test_round2_p1_4_install_sh_strict_args` | 跨主版本上游升级须适配后复查；`Approval.swift` 目前通过 `swiftc -typecheck` 与 `--check` 检查 |

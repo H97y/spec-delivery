@@ -12,7 +12,7 @@ import unicodedata
 import uuid
 from pathlib import Path
 
-from native import HOME, need, run, sha, signature
+from native import HOME, header, need, run, sha, signature
 
 ROOT = Path.cwd()
 BASE = HOME / ".local/state/spec-delivery"
@@ -22,6 +22,28 @@ SPEC = "openspec/specs/"
 CHANGES = "openspec/changes/"
 ARCHIVE = CHANGES + "archive/"
 SDD_SCRATCH = ".superpowers/sdd/"
+MANAGED_MOUNT_PATHS = (".agents/skills/spec-delivery", ".claude/skills/spec-delivery")
+CLIENT_SESSION_VARS = (
+    ("CODEX_THREAD_ID", "codex"),
+    ("ANTIGRAVITY_CONVERSATION_ID", "antigravity"),
+    ("CLAUDE_SESSION_ID", "claude"),
+)
+PUBLIC_EVENT_FIELDS = (
+    "time",
+    "action",
+    "artifact",
+    "epoch",
+    "gate",
+    "task",
+    "request",
+    "decision",
+    "test",
+    "exit",
+    "review",
+    "path",
+    "sources",
+    "paths",
+)
 
 
 def now():
@@ -108,13 +130,14 @@ def save(path, obj):
 
 
 @contextlib.contextmanager
-def lock(directory):
+def lock(directory, shared=False):
     secure(directory)
+    mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
     with os.fdopen(
         os.open(directory / ".lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600), "r+"
     ) as handle:
         try:
-            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(handle, mode | fcntl.LOCK_NB)
         except BlockingIOError:
             raise ValueError("有未结束的操作，禁止抢占")
         yield
@@ -141,11 +164,42 @@ def items(*args):
     return {os.fsdecode(x) for x in run("git", *args, "-z", "--").split(b"\0") if x}
 
 
+def is_managed_skill_mount(rel_path):
+    """仅识别未跟踪且经核实的单项目 spec-delivery 技能挂载软链，保留对普通业务软链的保护。"""
+    if rel_path not in MANAGED_MOUNT_PATHS:
+        return False
+    p = ROOT / rel_path
+    if not p.is_symlink() or p.parent.resolve() != p.parent:
+        return False
+    if git("ls-files", "--", ":(literal)" + rel_path):
+        return False
+    try:
+        target = p.resolve()
+        if not target.is_dir():
+            return False
+        skill_md = target / "SKILL.md"
+        sd_py = target / "scripts/sd.py"
+        state_py = target / "scripts/state.py"
+        if (
+            not skill_md.is_file()
+            or not sd_py.is_file()
+            or sd_py.is_symlink()
+            or not state_py.is_file()
+            or state_py.is_symlink()
+        ):
+            return False
+        header(skill_md, "spec-delivery")
+        return True
+    except (ValueError, OSError):
+        return False
+
+
 def changes(base):
     names = items("diff", "--no-renames", "--name-only", base) | items(
         "diff", "--no-renames", "--name-only", "--cached", base
     )
-    return names | items("ls-files", "--others", "--exclude-standard")
+    untracked = {p for p in items("ls-files", "--others", "--exclude-standard") if not is_managed_skill_mount(p)}
+    return names | untracked
 
 
 def scope_key(name):
@@ -295,25 +349,79 @@ def diff_text(s):
     return "\n".join(result)
 
 
-def client():
-    return os.getenv("SD_CLIENT") or (
-        "codex"
-        if os.getenv("CODEX_THREAD_ID")
-        else "claude"
-        if os.getenv("CLAUDE_SESSION_ID") or os.getenv("CLAUDECODE")
+def resolve_session():
+    """解析来源绑定的会话 key、客户端、来源类型与原始 ID；客户端变量严格优先于 SD_SESSION。"""
+    found = [(var, cli, os.getenv(var)) for var, cli in CLIENT_SESSION_VARS if os.getenv(var)]
+    if len(found) > 1:
+        names = ", ".join(var for var, _, _ in found)
+        raise ValueError(f"检测到多个客户端会话变量冲突（{names}），请清理多余变量以明确当前会话")
+    if len(found) == 1:
+        _, cli, raw_id = found[0]
+        return f"env:{cli}:{raw_id}", cli, "env", raw_id
+    raw_id = os.getenv("SD_SESSION")
+    explicit_client = os.getenv("SD_CLIENT")
+    if explicit_client is not None:
+        need(re.fullmatch(r"[a-z0-9_-]{1,32}", explicit_client), "SD_CLIENT 格式非法")
+    cli = explicit_client or (
+        "claude"
+        if os.getenv("CLAUDECODE")
         else "antigravity"
-        if os.getenv("ANTIGRAVITY_CONVERSATION_ID") or os.getenv("ANTIGRAVITY_AGENT")
+        if os.getenv("ANTIGRAVITY_AGENT")
         else "terminal"
     )
+    if not raw_id:
+        return None, cli, None, None
+    return f"sd:{cli}:{raw_id}", cli, "sd", raw_id
+
+
+def parse_owner_key(value):
+    if not isinstance(value, str):
+        return None, None, None
+    parts = value.split(":", 2)
+    if len(parts) == 3 and parts[0] in ("env", "sd"):
+        return parts[0], parts[1], parts[2]
+    return None, None, value
+
+
+def client():
+    return resolve_session()[1]
 
 
 def current_session():
-    return (
-        os.getenv("SD_SESSION")
-        or os.getenv("CODEX_THREAD_ID")
-        or os.getenv("CLAUDE_SESSION_ID")
-        or os.getenv("ANTIGRAVITY_CONVERSATION_ID")
-    )
+    return resolve_session()[0]
+
+
+def is_owner(s, current_key=None):
+    """核对持有人身份；新记录严格比对来源+客户端+ID，旧无前缀记录仅在同客户端同源下兼容。"""
+    owner_val = s.get("owner")
+    if not owner_val:
+        return False
+    cur = current_key if current_key is not None else current_session()
+    if not cur:
+        return False
+    if ":" in owner_val:
+        return owner_val == cur
+    kind, cli, raw_id = parse_owner_key(cur)
+    owner_cli = s.get("client")
+    if raw_id != owner_val or cli != owner_cli:
+        return False
+    if owner_cli == "terminal":
+        return kind == "sd"
+    return True
+
+
+def is_retired(s, current_key):
+    retired = s.get("retired", [])
+    if current_key in retired:
+        return True
+    _, _, raw_id = parse_owner_key(current_key)
+    return raw_id in retired
+
+
+def public_event(event):
+    if not isinstance(event, dict):
+        return None
+    return {k: event[k] for k in PUBLIC_EVENT_FIELDS if k in event}
 
 
 def owner_display(s):
@@ -323,9 +431,9 @@ def owner_display(s):
 
 
 def session():
-    value = current_session()
-    need(value and re.fullmatch(r"[\w.-]{1,128}", value), "请为本会话设置唯一 SD_SESSION 并保持不变")
-    return value
+    key, _, _, raw_id = resolve_session()
+    need(raw_id and re.fullmatch(r"[\w.-]{1,128}", raw_id), "请为本会话设置唯一 SD_SESSION 并保持不变")
+    return key
 
 
 def instance_dir(s):
@@ -338,6 +446,41 @@ def instance_dir(s):
 
 def root_lock():
     return STORE / repository()
+
+
+def worktree_lock():
+    return root_lock() / "worktrees" / signature([str(ROOT)])
+
+
+def unfinished_transactions():
+    """发现当前工作区和分支下处于 ARCHIVING 阶段的未完成事务。"""
+    root_dir = root_lock()
+    if not root_dir.exists():
+        return []
+    project = repository()
+    cur_branch = branch()
+    cur_root = str(ROOT)
+    found = set()
+    for state_file in root_dir.glob("*/state.json"):
+        try:
+            s = load(state_file)
+        except (ValueError, OSError):
+            continue
+        if (
+            s.get("project") == project
+            and s.get("root") == cur_root
+            and s.get("branch") == cur_branch
+            and s.get("stage") == "ARCHIVING"
+            and s.get("id")
+            and s.get("instance")
+        ):
+            ref = root_dir / "index" / signature([cur_root, cur_branch, s["id"]])
+            try:
+                if ref.exists() and load(ref) == s["instance"]:
+                    found.add(s["id"])
+            except (ValueError, OSError):
+                continue
+    return sorted(found)
 
 
 def lookup(name):

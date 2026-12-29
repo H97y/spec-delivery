@@ -8,6 +8,8 @@ import re
 import subprocess
 from pathlib import Path
 
+from platform_compat import resolve_command
+
 ROOT = Path.cwd()
 AC_RE = re.compile(r"(?<![A-Za-z0-9_-])AC-[0-9]+(?![A-Za-z0-9_-])")
 
@@ -25,8 +27,10 @@ def require(ok, message):
 # 以 CLI 的 JSON 结果为准，并核对项目根目录，避免从子目录或其他 store 误读同名变更。
 def openspec(*args):
     p = subprocess.run(
-        ["openspec", *args, "--json"],
+        resolve_command(["openspec", *args, "--json"]),
         text=True,
+        encoding="utf-8",
+        errors="replace",
         capture_output=True,
         timeout=90,
         env={**os.environ, "OPENSPEC_TELEMETRY": "0", "DO_NOT_TRACK": "1", "OPENSPEC_NO_UPDATE_CHECK": "1"},

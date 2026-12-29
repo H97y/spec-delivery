@@ -15,6 +15,97 @@ IS_MACOS = sys.platform == "darwin"
 IS_LINUX = sys.platform.startswith("linux")
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
 
+_PS_HELLO_CHECK = (
+    "Add-Type -AssemblyName System.Runtime.WindowsRuntime; "
+    "$null = [Windows.Security.Credentials.UI.UserConsentVerifier, Windows.Security.Credentials.UI, ContentType=WindowsRuntime]; "
+    "$op = [Windows.Security.Credentials.UI.UserConsentVerifier]::CheckAvailabilityAsync(); "
+    "$asTask = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.IsGenericMethod -and $_.GetParameters().Count -eq 1 })[0]; "
+    "$res = $asTask.MakeGenericMethod([Windows.Security.Credentials.UI.UserConsentVerifierAvailability]).Invoke($null, @($op)).GetAwaiter().GetResult(); "
+    "Write-Output $res"
+)
+
+
+def configure_utf8_stdio():
+    """Windows 下将标准输出与错误流切换为 UTF-8，避免 cp936 导致输出中文或符号时异常。"""
+    if not IS_WINDOWS:
+        return
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
+def user_home(env=None, platform=None):
+    """返回用户主目录；Windows 下优先尊重非空的 HOME 环境变量。"""
+    environ = os.environ if env is None else env
+    plat = sys.platform if platform is None else platform
+    if plat == "win32":
+        raw = environ.get("HOME")
+        if raw and raw.strip():
+            return Path(raw).expanduser().resolve()
+    return Path.home().resolve()
+
+
+def expand_user_path(raw, env=None, platform=None):
+    """展开 ~ 前缀路径；Windows 下尊重非空 HOME 环境变量。"""
+    text = str(raw)
+    plat = sys.platform if platform is None else platform
+    environ = os.environ if env is None else env
+    if plat == "win32" and (text == "~" or text.startswith(("~/", "~\\"))):
+        home_env = environ.get("HOME")
+        if home_env and home_env.strip():
+            base = user_home(environ, plat)
+            return base if text == "~" else base / text[2:]
+    return Path(text).expanduser()
+
+
+def resolve_command(cmd, platform=None, which=None):
+    """Windows 下通过 shutil.which 解析 npm .cmd/.bat/.exe 可执行 shim；POSIX 原样返回。"""
+    args = [str(c) for c in cmd]
+    plat = platform or sys.platform
+    if not args or plat != "win32":
+        return args
+    exe = args[0]
+    probe_which = which or shutil.which
+    is_abs = exe.startswith(("/", "\\")) or (len(exe) >= 3 and exe[1] == ":" and exe[2] in ("/", "\\"))
+    has_ext = bool(os.path.splitext(exe)[1])
+    if is_abs and has_ext:
+        return args
+    resolved = probe_which(exe)
+    if resolved:
+        args[0] = resolved
+    return args
+
+
+def check_windows_hello(ps_bin=None, platform=None, runner=None):
+    """探测 Windows Hello（UserConsentVerifier）实际可用性，返回 (available, detail)。"""
+    plat = platform or sys.platform
+    if plat != "win32":
+        return False, "非 Windows 平台"
+    ps = ps_bin or shutil.which("pwsh") or shutil.which("powershell.exe") or shutil.which("powershell")
+    if not ps:
+        return False, "缺少 PowerShell"
+    run_fn = runner or subprocess.run
+    try:
+        proc = run_fn(
+            [ps, "-NoProfile", "-NonInteractive", "-Command", _PS_HELLO_CHECK],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+        )
+        out = (proc.stdout or "").strip()
+        if proc.returncode == 0 and out == "Available":
+            return True, "Available"
+        detail = (out or (proc.stderr or "").strip() or f"exit={proc.returncode}")[:120]
+        return False, detail or "不可用"
+    except (OSError, subprocess.SubprocessError):
+        return False, "探测失败"
+
 
 def require_python_version(minimum=(3, 9)):
     if sys.version_info < minimum:
@@ -76,6 +167,7 @@ def create_dir_link(dest, raw_target):
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            errors="replace",
             timeout=30,
         )
         if proc.returncode != 0:
@@ -126,7 +218,7 @@ def secure_private_dir(folder, base):
     base.mkdir(mode=0o700, parents=True, exist_ok=True)
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     if IS_WINDOWS:
-        home = Path.home().resolve()
+        home = user_home()
         for p, existed in ((base, base_existed), (folder, folder_existed)):
             if is_link_or_junction(p) or not p.is_dir():
                 raise ValueError("私有目录路径异常")
@@ -277,7 +369,7 @@ def _tkinter_available():
         return False
 
 
-def approval_backend(scripts_dir, platform=None, which=None, has_tk=None, env=None):
+def approval_backend(scripts_dir, platform=None, which=None, has_tk=None, env=None, win_auth_check=None):
     """按平台返回独立审批队列后端信息；缺少系统认证或桌面依赖时明确标 blocked。"""
     plat = platform or sys.platform
     probe_which = which or shutil.which
@@ -346,6 +438,25 @@ def approval_backend(scripts_dir, platform=None, which=None, has_tk=None, env=No
         if not tk_ok:
             missing.append("tkinter")
         if not missing:
+            if win_auth_check is not None:
+                res = win_auth_check() if callable(win_auth_check) else win_auth_check
+                if isinstance(res, tuple):
+                    auth_ok, auth_detail = bool(res[0]), str(res[1])
+                else:
+                    auth_ok, auth_detail = bool(res), ""
+            else:
+                auth_ok, auth_detail = check_windows_hello(ps_bin=ps_bin, platform=plat)
+            if not auth_ok:
+                suffix = f": {auth_detail}" if auth_detail else ""
+                return dict(
+                    supported=False,
+                    platform=plat,
+                    argv=[],
+                    command=None,
+                    label=f"无可用本机审批端（Windows Hello 不可用{suffix}），只可等待",
+                    capability=f"blocked(Windows Hello 不可用{suffix})",
+                    missing=["Windows Hello(UserConsentVerifier)"],
+                )
             argv = [sys.executable, "-I", "-B", str(scripts / "approval_windows.py")]
             return dict(
                 supported=True,

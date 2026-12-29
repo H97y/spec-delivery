@@ -11,8 +11,9 @@ from pathlib import Path
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import approval_core
+from platform_compat import configure_utf8_stdio, user_home
 
-BASE = Path.home() / ".local/state/spec-delivery"
+BASE = user_home() / ".local/state/spec-delivery"
 SD_SCRIPT = Path(__file__).resolve().with_name("sd.py")
 
 
@@ -33,6 +34,8 @@ def authenticate(reason):
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=120,
     )
     if proc.returncode != 0:
@@ -40,13 +43,14 @@ def authenticate(reason):
 
 
 def main(argv=None):
+    configure_utf8_stdio()
     args = sys.argv[1:] if argv is None else list(argv)
     if args:
         if len(args) != 2 or args[0] != "--check":
             return 2
         try:
             return approval_core.run_check_mode(BASE, args[1], SD_SCRIPT, can_authenticate)
-        except (ValueError, OSError, subprocess.SubprocessError) as exc:
+        except (ValueError, TypeError, OSError, subprocess.SubprocessError) as exc:
             print(str(exc), file=sys.stderr)
             return 1
     if not can_authenticate():

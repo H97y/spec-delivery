@@ -8,9 +8,11 @@ import sys
 import tempfile
 from pathlib import Path
 
-HOME = Path.home()
-CLAUDE = Path(os.getenv("CLAUDE_CONFIG_DIR") or HOME / ".claude").expanduser()
-CODEX = Path(os.getenv("CODEX_HOME") or HOME / ".codex").expanduser()
+from platform_compat import expand_user_path, resolve_command, user_home
+
+HOME = user_home()
+CLAUDE = expand_user_path(os.getenv("CLAUDE_CONFIG_DIR") or HOME / ".claude")
+CODEX = expand_user_path(os.getenv("CODEX_HOME") or HOME / ".codex")
 SHARED = HOME / ".agents/skills"
 GEMINI = HOME / ".gemini"
 PUBLIC = (SHARED, CLAUDE / "skills", CODEX / "skills", GEMINI / "skills")
@@ -44,7 +46,7 @@ def signature(obj):
 # 关闭 OpenSpec 遥测与更新检查，失败时只回传有限长度的诊断信息。
 def run(*cmd, cwd=None):
     p = subprocess.run(
-        cmd,
+        resolve_command(cmd),
         cwd=cwd,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -55,6 +57,8 @@ def run(*cmd, cwd=None):
             "OPENSPEC_NO_UPDATE_CHECK": "1",
             "DO_NOT_TRACK": "1",
             "GIT_OPTIONAL_LOCKS": "0",
+            "PYTHONUTF8": "1",
+            "PYTHONIOENCODING": "utf-8",
         },
     )
     need(p.returncode == 0, f"{cmd[0]} {cmd[1]} 失败 " + p.stderr.decode(errors="replace")[:320])
@@ -90,7 +94,7 @@ def version(text, minimum):
 # 没有记录时仅接受唯一的 Codex 缓存候选，不能按目录名猜最新版，以免使用过期或未启用的副本。
 def plugin():
     db = CLAUDE / "plugins/installed_plugins.json"
-    entries = json.loads(db.read_text())["plugins"] if db.is_file() else {}
+    entries = json.loads(db.read_text(encoding="utf-8"))["plugins"] if db.is_file() else {}
     for key in (MARKET, "superpowers@claude-plugins-official"):
         active = [x for x in entries.get(key, []) if x.get("scope") == "user"]
         if not active:
@@ -111,7 +115,7 @@ def plugin():
 def sp_root():
     base, recorded, provider = plugin()
     manifest = base / (".codex-plugin" if provider == "codex" else ".claude-plugin") / "plugin.json"
-    data = json.loads(manifest.read_text())
+    data = json.loads(manifest.read_text(encoding="utf-8"))
     need(
         data["name"] == "superpowers" and (not recorded or recorded == data["version"]),
         "插件记录与清单不一致",
@@ -170,7 +174,9 @@ def names(root):
             # 保留同名自定义封装。
             if key == "openspec" or (
                 key.startswith("openspec-")
-                and re.search(r"^\s+author:\s*openspec\s*$", f.read_text().partition("\n---\n")[0], re.M)
+                and re.search(
+                    r"^\s+author:\s*openspec\s*$", f.read_text(encoding="utf-8").partition("\n---\n")[0], re.M
+                )
             ):
                 ordinary.add(key)
     for n in powers | ordinary:
@@ -197,7 +203,7 @@ def plugin_absent():
     db = CLAUDE / "plugins/installed_plugins.json"
     if db.is_file():
         try:
-            entries = json.loads(db.read_text()).get("plugins", {})
+            entries = json.loads(db.read_text(encoding="utf-8")).get("plugins", {})
         except (OSError, ValueError, TypeError, AttributeError):
             return False
         for key in (MARKET, "superpowers@claude-plugins-official"):
@@ -258,7 +264,7 @@ def doctor():
     with tempfile.TemporaryDirectory() as directory:
         trial = Path(directory).resolve()
         (trial / "openspec/changes").mkdir(parents=True)
-        (trial / "openspec/config.yaml").write_text("schema: spec-driven\n")
+        (trial / "openspec/config.yaml").write_text("schema: spec-driven\n", encoding="utf-8")
         run("openspec", "new", "change", "probe-delivery", cwd=trial)
         plan = json.loads(run("openspec", "status", "--change", "probe-delivery", "--json", cwd=trial))
         need(
@@ -281,11 +287,12 @@ def doctor():
         if brief and brief.is_file() and brief.resolve().is_relative_to(root.resolve()) and shutil.which("bash"):
             sample = trial / "tasks.md"
             sample.write_text(
-                "# Tasks\n\n## Global Constraints\n\nBOUND\n\n## 1. Test\n\n### Task 1.1: Alpha\n\n- [ ] 1.1 AC-01 Alpha\n\n### Task 1.2: Beta\n\n- [ ] 1.2 AC-02 Beta\n"
+                "# Tasks\n\n## Global Constraints\n\nBOUND\n\n## 1. Test\n\n### Task 1.1: Alpha\n\n- [ ] 1.1 AC-01 Alpha\n\n### Task 1.2: Beta\n\n- [ ] 1.2 AC-02 Beta\n",
+                encoding="utf-8",
             )
             try:
                 run("bash", str(brief), str(sample), "1.1", str(trial / "brief"), cwd=trial)
-                body = (trial / "brief").read_text()
+                body = (trial / "brief").read_text(encoding="utf-8")
                 if "BOUND" in body and "Alpha" in body and "Beta" not in body:
                     result["brief"] = "ok"
             except (ValueError, OSError, subprocess.SubprocessError):
@@ -322,7 +329,7 @@ def doctor():
             archive="ok" if has_sync else "blocked(缺少 openspec-sync-specs，预览同步指引不可用)",
         ),
         clients={
-            str(p): p.is_file() and "spec-delivery:start" in p.read_text()
+            str(p): p.is_file() and "spec-delivery:start" in p.read_text(encoding="utf-8")
             for p in (CLAUDE / "CLAUDE.md", CODEX / "AGENTS.md", GEMINI / "AGENTS.md")
         },
     )

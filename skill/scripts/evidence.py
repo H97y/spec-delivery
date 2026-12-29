@@ -9,6 +9,7 @@ from pathlib import Path
 from xml.etree import ElementTree
 
 import check
+import platform_compat
 from native import need, sha, signature
 from state import (
     atomic,
@@ -26,7 +27,7 @@ from state import (
 
 def requirements(plan, tasks, task_scenarios=None):
     # 规划时只解析验证条件。任意命令都必须由执行者在 test -- 后再次明确给出。
-    lines = plan.read_text().splitlines()
+    lines = plan.read_text(encoding="utf-8").splitlines()
     expected = {}
     for i, task in enumerate(tasks):
         number = task["description"].split()[0]
@@ -427,13 +428,21 @@ def run_test(s, args, argv):
         inputs=start,
         red=args.red,
     )
+    if args.timezone and platform_compat.IS_WINDOWS:
+        row["timezoneWarning"] = "Windows 子进程可能忽略 POSIX TZ 环境变量，请核对测试日志中的实际时区"
     with log.open("xb") as stream:
-        proc = subprocess.run(argv, stdout=stream, stderr=subprocess.STDOUT, env=env, timeout=args.timeout)
+        proc = subprocess.run(
+            platform_compat.resolve_command(argv),
+            stdout=stream,
+            stderr=subprocess.STDOUT,
+            env=env,
+            timeout=args.timeout,
+        )
     row.update(exit=proc.returncode, digest=file_hash(log), reports=[], issues=[])
     row["after"] = workspace(s, True)
     if row["after"] != start:
         row["issues"].append("测试输入发生变化")
-    output = log.read_text(errors="replace")
+    output = log.read_text(encoding="utf-8", errors="replace")
     row["summaries"] = re.findall(
         r"(?m)^.*(?:Tests run:|Tests:|(?:ℹ|#)\s+tests |Ran \d+ tests?).*$", output
     )[-30:]
@@ -497,6 +506,11 @@ def run_test(s, args, argv):
                 row["batches"] = batches
         else:
             row["manual"] = False
+    if args.timezone and platform_compat.IS_WINDOWS and not args.static:
+        tz_reason = "Windows 下 POSIX TZ 环境变量未必对子进程生效，需人工核对日志中的实际时区"
+        row["manual"] = True
+        prior = row.get("manualReason")
+        row["manualReason"] = f"{prior}；{tz_reason}" if prior else tz_reason
     if args.red:
         need(proc.returncode != 0, "RED 必须实际失败")
     elif proc.returncode:

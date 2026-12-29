@@ -36,10 +36,13 @@ from native import (
     sha,
 )
 from platform_compat import (
+    configure_utf8_stdio,
     create_dir_link,
+    expand_user_path,
     is_junction,
     is_link_or_junction,
     remove_dir_link,
+    resolve_command,
     secure_private_dir,
 )
 
@@ -172,7 +175,7 @@ def selected_clients(explicit):
     if explicit is not None:
         return explicit
     if CLIENTS_PREF.is_file():
-        saved = parse_clients(",".join(json.loads(CLIENTS_PREF.read_text())))
+        saved = parse_clients(",".join(json.loads(CLIENTS_PREF.read_text(encoding="utf-8"))))
         if saved:
             return saved
     return list(CLIENT_KEYS)
@@ -240,7 +243,24 @@ def allowed(p):
     )
 
 
-# 按原权限写回文件。值为 None 表示恢复到原先不存在的状态，链接只允许落到共享入口。
+def _link_matches(p, actual, expected):
+    if actual == expected:
+        return True
+    if p == LINK and isinstance(actual, str) and isinstance(expected, str):
+        if actual.startswith(("link:", "junction:")) and expected.startswith(("link:", "junction:")):
+            def _target_real(spec):
+                raw = spec.split(":", 1)[1]
+                tp = Path(raw)
+                return (tp if tp.is_absolute() else (p.parent / tp)).resolve()
+
+            try:
+                return _target_real(actual) == _target_real(expected)
+            except OSError:
+                return False
+    return False
+
+
+# 按原权限写回文件。值为 None 表示恢复到原先不存在的状态，链接只允许落到共享入口。返回实际写入值。
 def write(p, value, mode):
     need(allowed(p), f"不是本安装器管理的路径 {p}")
     if value is None:
@@ -248,12 +268,11 @@ def write(p, value, mode):
             remove_dir_link(p)
         else:
             p.unlink(missing_ok=True)
-        return
+        return None
     p.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     if isinstance(value, str):
         need(p == LINK and value.startswith(("link:", "junction:")), "链接记录不一致")
-        create_dir_link(p, value.split(":", 1)[1])
-        return
+        return create_dir_link(p, value.split(":", 1)[1])
     fd, tmp = tempfile.mkstemp(dir=p.parent)
     try:
         with os.fdopen(fd, "wb") as stream:
@@ -265,6 +284,7 @@ def write(p, value, mode):
         os.replace(tmp, p)
     finally:
         Path(tmp).unlink(missing_ok=True)
+    return value
 
 
 # 仅将 active.json 视作可回滚快照。pending 表示未完成，restored 表示已经撤销。
@@ -286,27 +306,31 @@ def commit(edits, check_link=True, doctor_script=None):
     snap = Path(tempfile.mkdtemp(prefix=datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f-"), dir=HISTORY))
     meta = []
     for i, (p, before, after) in enumerate(edits):
-        mode = stat.S_IMODE(p.stat().st_mode) if before is not None and not p.is_symlink() else 0o600
+        mode = stat.S_IMODE(p.stat().st_mode) if before is not None and not is_link_or_junction(p) else 0o600
         meta.append(dict(path=str(p), old=stamp(before), new=stamp(after), mode=mode))
         if isinstance(before, bytes):
             (snap / str(i)).write_bytes(before)
     work = snap / "pending.json"
-    work.write_text(json.dumps(meta, ensure_ascii=False, indent=2))
+    work.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
     changed = []
     probe_script = doctor_script or (SK / "scripts/sd.py")
     try:
         for (p, before, after), record in zip(edits, meta):
             need(readback(p) == before, f"检测到并发写入，停止修改 {p}")
-            write(p, after, record["mode"])
-            changed.append((p, before, after, record["mode"]))
-            need(readback(p) == after, f"写入复核失败 {p}")
+            actual = write(p, after, record["mode"])
+            changed.append((p, before, actual, record["mode"]))
+            rb = readback(p)
+            need(rb == actual and _link_matches(p, rb, after), f"写入复核失败 {p}")
+            if actual != after:
+                record["new"] = stamp(actual)
+                work.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
         if check_link:
             need(LINK.samefile(SK), "Claude Code 链接未指向同一目录")
         run(sys.executable, "-B", str(probe_script), "doctor", cwd=HOME)
         work.rename(snap / "active.json")
     except BaseException:
-        for p, before, after, mode in reversed(changed):
-            if readback(p) == after:
+        for p, before, actual, mode in reversed(changed):
+            if readback(p) == actual:
                 write(p, before, mode)
         print("安装未完成，已尝试恢复本次写入。检查备份", snap, file=sys.stderr)
         raise
@@ -338,7 +362,7 @@ def rollback():
         return
     index = manifests[-1]
     changes = []
-    for i, r in enumerate(json.loads(index.read_text())):
+    for i, r in enumerate(json.loads(index.read_text(encoding="utf-8"))):
         p = Path(r["path"])
         need(allowed(p), "备份路径不属于当前安装")
         current = readback(p)
@@ -354,17 +378,17 @@ def rollback():
     for p, current, before, mode in reversed(changes):
         need(readback(p) == current, "回滚时有并发写入")
         write(p, before, mode)
-        need(readback(p) == before, "回滚校验失败")
+        need(_link_matches(p, readback(p), before), "回滚校验失败")
     index.rename(index.parent / "restored.json")
     for p in (SK / "scripts", SK / "references", SK / "agents", SK):
-        if p.is_dir() and not p.is_symlink() and not any(p.iterdir()):
+        if p.is_dir() and not is_link_or_junction(p) and not any(p.iterdir()):
             p.rmdir()
     print("已恢复上次同步前的文件", index.parent)
 
 
 # 只读规划单项目挂载：预检全部父目录真实边界/类型/权限及排除文件，供预览与原子执行共享。
 def plan_link_project(target_dir):
-    project = Path(target_dir).expanduser().resolve()
+    project = expand_user_path(target_dir).resolve()
     need(project.is_dir(), f"目标项目目录不存在 {project}")
     need(SOURCE.is_dir() and SOURCE.resolve() == SOURCE, f"找不到有效技能源目录 {SOURCE}")
     source_real = SOURCE.resolve()
@@ -410,16 +434,20 @@ def plan_link_project(target_dir):
     exclude_edit = None
     subdir_hint = None
     top_proc = subprocess.run(
-        ["git", "-C", str(project), "rev-parse", "--show-toplevel"],
+        resolve_command(["git", "-C", str(project), "rev-parse", "--show-toplevel"]),
         text=True,
+        encoding="utf-8",
+        errors="replace",
         capture_output=True,
         timeout=30,
     )
     if top_proc.returncode == 0:
         toplevel = Path(top_proc.stdout.strip()).resolve()
         tracked_proc = subprocess.run(
-            ["git", "-C", str(project), "ls-files", "--", *rel_paths],
+            resolve_command(["git", "-C", str(project), "ls-files", "--", *rel_paths]),
             text=True,
+            encoding="utf-8",
+            errors="replace",
             capture_output=True,
             timeout=30,
         )
@@ -431,7 +459,7 @@ def plan_link_project(target_dir):
             rel
             for rel in rel_paths
             if subprocess.run(
-                ["git", "-C", str(project), "check-ignore", "-q", "--", rel],
+                resolve_command(["git", "-C", str(project), "check-ignore", "-q", "--", rel]),
                 capture_output=True,
                 timeout=30,
             ).returncode
@@ -440,15 +468,19 @@ def plan_link_project(target_dir):
         if unignored:
             if toplevel == project:
                 ex_proc = subprocess.run(
-                    ["git", "-C", str(project), "rev-parse", "--git-path", "info/exclude"],
+                    resolve_command(["git", "-C", str(project), "rev-parse", "--git-path", "info/exclude"]),
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     capture_output=True,
                     timeout=30,
                 )
                 need(ex_proc.returncode == 0, "无法定位 .git/info/exclude")
                 common_proc = subprocess.run(
-                    ["git", "-C", str(project), "rev-parse", "--git-common-dir"],
+                    resolve_command(["git", "-C", str(project), "rev-parse", "--git-common-dir"]),
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     capture_output=True,
                     timeout=30,
                 )
@@ -567,6 +599,7 @@ def link_project(target_dir, dry_run=False):
 
 # 管理端命令。先处理只读查询与回滚，再计算同步差异。预览和检查均在提交前退出。
 def main():
+    configure_utf8_stdio()
     ap = argparse.ArgumentParser(description=__doc__)
     actions = ap.add_mutually_exclusive_group()
     for key in ["list", "check", "sync", "rollback", "update-grilling"]:
@@ -587,7 +620,7 @@ def main():
         return
     saved = {}
     for f in journal():
-        for m in json.loads(f.read_text()):
+        for m in json.loads(f.read_text(encoding="utf-8")):
             saved[Path(m["path"])] = m["new"]
     if args.update_grilling:
         need(not args.offline, "离线模式不能更新 grilling")
@@ -613,9 +646,9 @@ def main():
         return
     explicit_clients = parse_clients(args.clients)
     selected = selected_clients(explicit_clients)
-    need(not SK.is_symlink(), "来源目录为符号链接，未写入")
+    need(not is_link_or_junction(SK), "来源目录为符号链接，未写入")
     for sub in ("scripts", "agents", "references"):
-        need(not (SK / sub).is_symlink(), "来源子目录为符号链接，未写入")
+        need(not is_link_or_junction(SK / sub), "来源子目录为符号链接，未写入")
     if args.rollback:
         rollback()
         return
@@ -674,7 +707,7 @@ def main():
         propose(SK / k, v, True)
         propose(PACKAGE / k, v, True)
     if "claude" in selected:
-        if LINK.is_symlink():
+        if is_link_or_junction(LINK):
             need(LINK.resolve() == SK.resolve(), "Claude Code 已有其他同名技能")
         else:
             need(not LINK.exists(), "Claude Code 已有同名目录，未覆盖")

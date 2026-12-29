@@ -17,6 +17,7 @@ from platform_compat import (
     atomic_write_bytes,
     is_link_or_junction,
     open_private_lock,
+    resolve_command,
     secure_private_dir,
 )
 
@@ -283,7 +284,7 @@ def snapshot_tree(s):
 
         def run_idx(*cmd):
             p = subprocess.run(
-                ["git", *cmd],
+                resolve_command(["git", *cmd]),
                 cwd=ROOT,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -533,7 +534,7 @@ def register(s):
 def check_branch(s):
     need(
         not subprocess.run(
-            ["git", "merge-base", "--is-ancestor", s["base"], "HEAD"], capture_output=True
+            resolve_command(["git", "merge-base", "--is-ancestor", s["base"], "HEAD"]), capture_output=True
         ).returncode,
         "HEAD 偏离基线",
     )

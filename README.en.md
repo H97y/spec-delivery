@@ -72,14 +72,15 @@ All platform differences live inside the installers and `skill/scripts/platform_
 
 | Platform | Installer | Locking / Links / Permissions | Approval Backend | Current Verification Status |
 | --- | --- | --- | --- | --- |
-| **macOS** | `install.sh` (`sh`/`bash`/`zsh`) | `fcntl.flock` / symlinks / `uid + 0700` | `Approval.swift` (AppKit + `LocalAuthentication`) | 34/34 automated tests, `swiftc -typecheck`, and `--check` passed; interactive OS auth dialog still requires manual desktop verification |
+| **macOS** | `install.sh` (`sh`/`bash`/`zsh`) | `fcntl.flock` / symlinks / `uid + 0700` | `Approval.swift` (AppKit + `LocalAuthentication`) | 35/35 automated tests, `swiftc -typecheck`, and `--check` passed; interactive OS auth dialog still requires manual desktop verification |
 | **Linux** | `install.sh` (`sh`/`bash`/`zsh`) | `fcntl.flock` / symlinks / `uid + 0700` | `approval_linux.py` (`tkinter` + `pkexec` polkit, GUI session required) | Backend probing and shared approval-core unit tests passed; real `polkit` dialog pending Linux desktop verification |
 | **Windows (WSL2, recommended)** | `install.sh` | Same as Linux (full POSIX) | Same as Linux (holds pending without GUI) | Recommended for full POSIX parity |
 | **Windows (native)** | `install.ps1` (PowerShell 5.1+ / 7+) | `msvcrt.locking` / NTFS junction fallback without symlink privilege / best-effort `icacls` | `approval_windows.py` (`tkinter` + Windows Hello / `UserConsentVerifier`) | Backend probing and shared approval-core unit tests passed; `pwsh` syntax parsing and real Windows auth/locking pending native verification |
 
 - **Python interpreter probing**: `install.sh`, `prepare_acceptance.sh`, and `Approval.swift` automatically fall back from `python3` to `python` (verifying `>= 3.9`); `install.ps1` checks `py -3` → `python3` → `python`. If your machine only provides `python` (3.9+), substitute `python` for `python3` in manual commands.
 - **Line endings (Windows)**: Add `openspec/** text eol=lf` to `.gitattributes` to avoid byte-digest mismatches caused by `core.autocrlf`.
-- **Degradation policy**: Without a GUI session or OS authentication backend, `SD doctor` reports `blocked(...)` and pauses at the awaiting-approval stage. It never downgrades to a terminal `y/n` prompt or unauthenticated loopback HTTP.
+- **Windows runtime behavior**: File and subprocess I/O explicitly use UTF-8 with `PYTHONUTF8=1`; non-empty `HOME` is respected over `USERPROFILE`; npm `.cmd`/`.bat` shims (e.g. `openspec.cmd`) are resolved via `shutil.which`; Claude's global link supports NTFS junction fallback and rollback when symlink privilege is unavailable; `SD doctor` probes live Windows Hello (`UserConsentVerifier`) availability; tests using `--timezone` emit `timezoneWarning` and require manual review because Windows child processes may ignore POSIX `TZ`.
+- **Degradation policy**: Without a GUI session or OS authentication backend, `SD doctor` reports `blocked(...)` and pauses at the awaiting-approval stage. It never downgrades to a terminal `y/n` prompt or unauthenticated loopback HTTP. When optional `openspec-sync-specs` is absent, `SD preview` directs merging inside the isolated copy using the returned `specs`/`archive` instructions instead.
 
 ### 2. Upstream Skill & Tool Dependencies
 

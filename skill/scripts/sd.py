@@ -179,7 +179,7 @@ def new(args):
         None,
     )
     need(
-        config and re.search(r"(?m)^schema:[ \t]*spec-driven[ \t]*(?:#.*)?$", config.read_text()),
+        config and re.search(r"(?m)^schema:[ \t]*spec-driven[ \t]*(?:#.*)?$", config.read_text(encoding="utf-8")),
         "请先核实本地 spec-driven 项目配置",
     )
     s = create(name)
@@ -253,7 +253,7 @@ def a_body(s):
 
 
 def verify_progress(s):
-    raw = (folder(s) / "tasks.md").read_text().splitlines()
+    raw = (folder(s) / "tasks.md").read_text(encoding="utf-8").splitlines()
     completed = s["completed"]
     need(len(completed) <= len(s["tasks"]), "进度超出任务总数")
     for i, item in enumerate(s["tasks"]):
@@ -377,7 +377,7 @@ def inspect(s, uid):
             body = b_body(s)
             details = "授权按以下预览同步与归档，不含提交或推送。\n" + archive.summary(s, body["preview"])
             for row in s["reviews"]:
-                details += "\n审查记录\n" + evidence.artifact(s, row["id"], ".md").read_text()
+                details += "\n审查记录\n" + evidence.artifact(s, row["id"], ".md").read_text(encoding="utf-8")
         if s["exclude"]:
             details += "\n⚠ 排除项，逐一核对构建和测试依赖\n"
             for p, why in s["exclude"].items():
@@ -385,7 +385,7 @@ def inspect(s, uid):
                 current = file_hash(clean_path(p))
                 details += f"{p} · {why} · {delta or '无已跟踪净差异'}\n登记时 {s['initial'][p]} · A 时 {s['excludedAtA'][p]} · 当前 {current}\n"
         for name in sorted(s["plan"]):
-            details += "\n" + name + "\n" + (folder(s) / name).read_text()
+            details += "\n" + name + "\n" + (folder(s) / name).read_text(encoding="utf-8")
         details += "\n工作区差异（含暂存区）\n" + diff_text(s)
     return approval.display(s, uid, body, details)
 
@@ -1040,6 +1040,7 @@ def main():
 
 
 if __name__ == "__main__":
+    platform_compat.configure_utf8_stdio()
     try:
         result = main()
         if result is not None:

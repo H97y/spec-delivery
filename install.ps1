@@ -158,9 +158,20 @@ if ($hasDryRun -and $action -in @("sync", "list", "check", "rollback")) {
 
 $py = Find-Python
 function Invoke-Manage([string[]]$ManageArgs) {
-    $fullArgs = @($py.Prefix + @("-B", $ManagePy) + $ManageArgs)
-    & $py.Exe @fullArgs
-    exit $LASTEXITCODE
+    $prevUtf8 = $env:PYTHONUTF8
+    $env:PYTHONUTF8 = "1"
+    try {
+        $fullArgs = @($py.Prefix + @("-B", $ManagePy) + $ManageArgs)
+        & $py.Exe @fullArgs
+        $code = $LASTEXITCODE
+    } finally {
+        if ($null -eq $prevUtf8) {
+            Remove-Item Env:PYTHONUTF8 -ErrorAction SilentlyContinue
+        } else {
+            $env:PYTHONUTF8 = $prevUtf8
+        }
+    }
+    exit $code
 }
 
 if ($hasProject) {

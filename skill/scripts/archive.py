@@ -14,7 +14,8 @@ from pathlib import Path
 import approval
 import audit
 import check
-from native import need, run, sha, signature
+from native import need, only_native, run, sha, signature
+from platform_compat import resolve_command
 from state import (
     ARCHIVE,
     CHANGES,
@@ -139,9 +140,11 @@ def preflight_all_strict(s, body, source_dir):
                 tree(child)
                 shutil.copytree(child, trial / CHANGES / child.name)
         proc = subprocess.run(
-            ["openspec", "validate", "--all", "--strict", "--json"],
+            resolve_command(["openspec", "validate", "--all", "--strict", "--json"]),
             cwd=trial,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             capture_output=True,
             timeout=90,
             env={
@@ -149,6 +152,8 @@ def preflight_all_strict(s, body, source_dir):
                 "OPENSPEC_TELEMETRY": "0",
                 "DO_NOT_TRACK": "1",
                 "OPENSPEC_NO_UPDATE_CHECK": "1",
+                "PYTHONUTF8": "1",
+                "PYTHONIOENCODING": "utf-8",
             },
         )
         if proc.returncode != 0:
@@ -194,11 +199,21 @@ def prepare(s):
     s["destination"] = ARCHIVE + datetime.date.today().isoformat() + "-" + s["id"]
     need(not clean_path(s["destination"]).exists(), "归档目标已存在")
     write(s, "隔离预览", location=str(folder))
+    try:
+        has_sync_skill = bool(only_native("openspec-sync-specs"))
+    except ValueError:
+        has_sync_skill = False
+    next_hint = (
+        "SD read openspec-sync-specs；仅在副本编辑目标主规格，完成后请求 B"
+        if has_sync_skill
+        else "未安装 openspec-sync-specs；请按返回 specs/archive 规则仅在副本编辑目标主规格（保留既有 Title/Purpose 与未改场景），完成后请求 B"
+    )
     return dict(
         copy=str(folder),
         archive=instructions,
         specs=check.openspec("instructions", "specs", "--change", s["id"]),
-        next="SD read openspec-sync-specs；仅在副本编辑目标主规格，完成后请求 B",
+        syncSkill=has_sync_skill,
+        next=next_hint,
     )
 
 
@@ -324,12 +339,12 @@ def preview(s):
     ops = {}
     for rel in sorted(paths):
         source = clean_path(SPEC + rel)
-        old = source.read_text() if source.exists() else ""
+        old = source.read_text(encoding="utf-8") if source.exists() else ""
         dest = folder / SPEC / rel
-        new = dest.read_text() if dest.exists() else ""
+        new = dest.read_text(encoding="utf-8") if dest.exists() else ""
         parsed_old = parse_spec(old) if source.exists() else None
         expected = dict(parsed_old["requirements"]) if parsed_old else {}
-        delta_reqs = delta_blocks((ROOT / change / "specs" / rel).read_text())
+        delta_reqs = delta_blocks((ROOT / change / "specs" / rel).read_text(encoding="utf-8"))
         for d in sorted(
             (row for row in delta if row["spec"] + "/spec.md" == rel),
             key=lambda x: x["operation"] != "RENAMED",
@@ -375,7 +390,7 @@ def preview(s):
                     f"新建主规格缺少标题或 Purpose {rel}",
                 )
         else:
-            meta = clean_path(change + "/.openspec.yaml").read_text()
+            meta = clean_path(change + "/.openspec.yaml").read_text(encoding="utf-8")
             need(
                 not dest.exists()
                 and parsed_old is not None
@@ -397,8 +412,8 @@ def summary(s, preview):
         old, new = clean_path(rel), preview_root(s) / rel
         lines.extend(
             difflib.unified_diff(
-                old.read_text().splitlines(True) if old.exists() else [],
-                new.read_text().splitlines(True) if new.exists() else [],
+                old.read_text(encoding="utf-8").splitlines(True) if old.exists() else [],
+                new.read_text(encoding="utf-8").splitlines(True) if new.exists() else [],
                 rel,
                 rel,
             )

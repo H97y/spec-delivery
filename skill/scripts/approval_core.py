@@ -2,6 +2,7 @@
 
 import datetime
 import json
+import os
 import re
 import subprocess
 import sys
@@ -14,7 +15,10 @@ def _read_json(path):
     p = Path(path)
     if is_link_or_junction(p) or p.resolve() != p or not p.is_file():
         raise ValueError("记录路径或内容异常")
-    data = json.loads(p.read_bytes())
+    try:
+        data = json.loads(p.read_bytes())
+    except (ValueError, TypeError) as exc:
+        raise ValueError("记录内容格式异常") from exc
     if not isinstance(data, dict):
         raise ValueError("记录内容格式异常")
     return data
@@ -39,7 +43,7 @@ def is_archived(base_dir, request):
         return True
     try:
         return _read_json(target / "state.json").get("stage") == "ARCHIVED"
-    except (ValueError, OSError):
+    except (ValueError, TypeError, OSError):
         return False
 
 
@@ -57,14 +61,17 @@ def inspect_request(request, sd_script):
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        encoding="utf-8",
+        errors="replace",
+        env={**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"},
         timeout=90,
     )
     if proc.returncode != 0:
-        reason = proc.stderr.strip() or f"退出码 {proc.returncode}"
+        reason = (proc.stderr or "").strip() or f"退出码 {proc.returncode}"
         raise ValueError(f"无法核对原请求：{reason}\n请运行 SD next {change} 检查工作区、版本和请求状态。")
     try:
         result = json.loads(proc.stdout)
-    except ValueError as exc:
+    except (ValueError, TypeError) as exc:
         raise ValueError("无法解析审阅内容") from exc
     if not isinstance(result, dict) or result.get("request") != request:
         raise ValueError("无法解析审阅内容或请求引用不匹配")
@@ -81,7 +88,7 @@ def load_entries(base_dir):
     for file in queue_dir.glob("*.json"):
         try:
             item = _read_json(file)
-        except (ValueError, OSError):
+        except (ValueError, TypeError, OSError):
             continue
         uid = file.stem
         ts = item.get("time", "") if isinstance(item.get("time"), str) else ""
@@ -95,7 +102,7 @@ def load_entries(base_dir):
         if has_decision:
             try:
                 raw = _read_json(auth_path).get("decision", "异常")
-            except (ValueError, OSError):
+            except (ValueError, TypeError, OSError):
                 raw = "异常"
             if raw == "approved" and gate != "takeover" and is_archived(base_dir, item):
                 status = "approved(已归档)"
@@ -241,7 +248,7 @@ def run_tk_queue(base_dir, sd_script, authenticate_fn, title="OpenSpec 独立审
                     raise ValueError("此决定已关闭或引用不符")
                 if gate != "takeover" and is_archived(base_dir, request):
                     raise ValueError(f"变更 {change} 已完成归档，已消费的历史授权不可撤回。")
-            except (ValueError, OSError) as exc:
+            except (ValueError, TypeError, OSError) as exc:
                 messagebox.showerror(title, str(exc), parent=root)
                 return
             if not messagebox.askyesno(
@@ -256,13 +263,13 @@ def run_tk_queue(base_dir, sd_script, authenticate_fn, title="OpenSpec 独立审
                 )
                 messagebox.showinfo(title, f"已记录 {gate} · revoked，请运行 SD next {change}", parent=root)
                 refresh()
-            except (ValueError, OSError, subprocess.SubprocessError) as exc:
+            except (ValueError, TypeError, OSError, subprocess.SubprocessError) as exc:
                 messagebox.showerror(title, str(exc), parent=root)
             return
 
         try:
             first = inspect_request(request, sd_script)
-        except (ValueError, OSError, subprocess.SubprocessError) as exc:
+        except (ValueError, TypeError, OSError, subprocess.SubprocessError) as exc:
             messagebox.showerror(title, str(exc), parent=root)
             return
 
@@ -297,8 +304,8 @@ def run_tk_queue(base_dir, sd_script, authenticate_fn, title="OpenSpec 独立审
                 messagebox.showinfo(title, f"已记录 {gate} · {action}，请运行 SD next {change}", parent=win)
                 win.destroy()
                 refresh()
-            except (ValueError, OSError, subprocess.SubprocessError) as exc:
-                messagebox.showerror(win, str(exc), parent=win)
+            except (ValueError, TypeError, OSError, subprocess.SubprocessError) as exc:
+                messagebox.showerror(title, str(exc), parent=win)
 
         btns = tk.Frame(win)
         btns.pack(pady=(0, 10))

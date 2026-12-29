@@ -2135,10 +2135,23 @@ sd.main()
         self.assertIn("tkinter", linux_no_pk["capability"])
 
         win_ok = platform_compat.approval_backend(
-            scripts, platform="win32", which=lambda x: "pwsh.exe" if x == "pwsh" else None, has_tk=True
+            scripts,
+            platform="win32",
+            which=lambda x: "pwsh.exe" if x == "pwsh" else None,
+            has_tk=True,
+            win_auth_check=lambda: (True, "Available"),
         )
         self.assertTrue(win_ok["supported"])
         self.assertEqual(win_ok["capability"], "needs_manual_verify(Windows/Hello)")
+        win_no_hello = platform_compat.approval_backend(
+            scripts,
+            platform="win32",
+            which=lambda x: "pwsh.exe" if x == "pwsh" else None,
+            has_tk=True,
+            win_auth_check=lambda: (False, "NotConfiguredForUser"),
+        )
+        self.assertFalse(win_no_hello["supported"])
+        self.assertEqual(win_no_hello["capability"], "blocked(Windows Hello 不可用: NotConfiguredForUser)")
         win_miss = platform_compat.approval_backend(scripts, platform="win32", which=lambda x: None, has_tk=False)
         self.assertFalse(win_miss["supported"])
         self.assertIn("PowerShell", win_miss["capability"])
@@ -2196,6 +2209,244 @@ sd.main()
         manage_text = (SOURCE / "manage.py").read_text(encoding="utf-8")
         rule_block = manage_text.split('RULE = """', 1)[1].split('"""', 1)[0]
         self.assertLessEqual(len(rule_block.encode("utf-8")), 512)
+
+    def test_windows_compat_fixes(self):
+        """Windows 9 项兼容修复回归：UTF-8 编码、Hello 探测、联接回退、.cmd 解析、HOME、SKILL.md、preview 无 sync、TypeError、TZ。"""
+        import ast
+        import importlib
+        import types
+        from unittest.mock import patch
+
+        scripts_dir = SOURCE / "skill/scripts"
+        sys.path.insert(0, str(SOURCE))
+        sys.path.insert(0, str(scripts_dir))
+        import approval_core
+        import approval_windows
+        import platform_compat
+
+        # 1. 静态检查 manage.py 与 skill/scripts/*.py 所有 read_text/write_text/subprocess.run(text=True) 均指定 encoding="utf-8"（mklink 允许 errors="replace"）。
+        py_files = [SOURCE / "manage.py", *sorted(scripts_dir.glob("*.py"))]
+        encoding_issues = []
+        for pf in py_files:
+            tree = ast.parse(pf.read_text(encoding="utf-8"), filename=str(pf))
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Call):
+                    continue
+                kws = {kw.arg: kw.value for kw in node.keywords if kw.arg}
+                if isinstance(node.func, ast.Attribute) and node.func.attr in ("read_text", "write_text"):
+                    enc = kws.get("encoding")
+                    if not (isinstance(enc, ast.Constant) and enc.value == "utf-8"):
+                        encoding_issues.append(f"{pf.name}:{node.lineno} {node.func.attr} missing encoding='utf-8'")
+                if (
+                    isinstance(node.func, ast.Attribute)
+                    and node.func.attr == "run"
+                    and isinstance(node.func.value, ast.Name)
+                    and node.func.value.id == "subprocess"
+                ):
+                    text_kw = kws.get("text")
+                    if isinstance(text_kw, ast.Constant) and text_kw.value is True:
+                        enc = kws.get("encoding")
+                        err = kws.get("errors")
+                        has_utf8 = isinstance(enc, ast.Constant) and enc.value == "utf-8"
+                        is_mklink = (
+                            pf.name == "platform_compat.py"
+                            and isinstance(err, ast.Constant)
+                            and err.value == "replace"
+                            and node.args
+                            and isinstance(node.args[0], ast.List)
+                            and any(isinstance(el, ast.Constant) and el.value == "mklink" for el in node.args[0].elts)
+                        )
+                        if not (has_utf8 or is_mklink):
+                            encoding_issues.append(
+                                f"{pf.name}:{node.lineno} subprocess.run(text=True) missing encoding='utf-8'"
+                            )
+        self.assertEqual(encoding_issues, [])
+
+        # 2. Windows Hello 真实探测：NotConfiguredForUser / 非零退出报 blocked，Available 报 needs_manual_verify。
+        def _fake_hello_not_ready(*a, **kw):
+            return types.SimpleNamespace(returncode=0, stdout="NotConfiguredForUser\n", stderr="")
+
+        def _fake_hello_error(*a, **kw):
+            return types.SimpleNamespace(returncode=1, stdout="", stderr="WinRT unavailable")
+
+        def _fake_hello_ok(*a, **kw):
+            return types.SimpleNamespace(returncode=0, stdout="Available\n", stderr="")
+
+        with patch.object(platform_compat.subprocess, "run", side_effect=_fake_hello_not_ready):
+            res_nr = platform_compat.approval_backend(
+                scripts_dir, platform="win32", which=lambda x: "pwsh.exe" if x == "pwsh" else None, has_tk=True
+            )
+            self.assertFalse(res_nr["supported"])
+            self.assertIn("NotConfiguredForUser", res_nr["capability"])
+        with patch.object(platform_compat.subprocess, "run", side_effect=_fake_hello_error):
+            res_er = platform_compat.approval_backend(
+                scripts_dir, platform="win32", which=lambda x: "pwsh.exe" if x == "pwsh" else None, has_tk=True
+            )
+            self.assertFalse(res_er["supported"])
+            self.assertTrue(res_er["capability"].startswith("blocked"))
+        with patch.object(platform_compat.subprocess, "run", side_effect=_fake_hello_ok):
+            res_ok = platform_compat.approval_backend(
+                scripts_dir, platform="win32", which=lambda x: "pwsh.exe" if x == "pwsh" else None, has_tk=True
+            )
+            self.assertTrue(res_ok["supported"])
+            self.assertEqual(res_ok["capability"], "needs_manual_verify(Windows/Hello)")
+
+        # 3. Claude 全局 LINK 在 Windows 目录联接回退时的 commit / active.json / 幂等 / rollback。
+        win_home = self.base / "win-junction-home"
+        win_sk = win_home / ".agents/skills/spec-delivery"
+        win_sk.mkdir(parents=True)
+        win_link = win_home / ".claude/skills/spec-delivery"
+        win_history = win_home / ".local/state/spec-delivery"
+        probe_script = self.base / "fake_doctor.py"
+        probe_script.write_text("import sys; sys.exit(0)\n", encoding="utf-8")
+        manage = importlib.import_module("manage")
+        rel_target = os.path.relpath(win_sk, win_link.parent)
+        junction_target = "junction:" + str(win_sk.resolve())
+        dummy_file = win_sk / "SKILL.md"
+        dummy_bytes = b"demo"
+
+        def _fake_create_link(dest, raw_target):
+            dest_p = Path(dest)
+            dest_p.parent.mkdir(parents=True, exist_ok=True)
+            resolved = (dest_p.parent / raw_target).resolve() if not Path(raw_target).is_absolute() else Path(raw_target).resolve()
+            dest_p.symlink_to(resolved, target_is_directory=True)
+            return "junction:" + str(resolved)
+
+        with (
+            patch.object(manage, "HOME", win_home),
+            patch.object(manage, "SK", win_sk),
+            patch.object(manage, "LINK", win_link),
+            patch.object(manage, "HISTORY", win_history),
+            patch.object(manage, "create_dir_link", side_effect=_fake_create_link),
+            patch.object(manage, "is_junction", side_effect=lambda p: Path(p) == win_link and win_link.is_symlink()),
+        ):
+            manage.commit(
+                [(dummy_file, None, dummy_bytes), (win_link, None, "link:" + rel_target)],
+                check_link=True,
+                doctor_script=probe_script,
+            )
+            manifests = manage.journal()
+            self.assertEqual(len(manifests), 1)
+            meta = json.loads(manifests[0].read_text(encoding="utf-8"))
+            link_rec = next(r for r in meta if Path(r["path"]) == win_link)
+            self.assertEqual(link_rec["new"], junction_target)
+            # 幂等复核：readback 返回 junction:，与 active.json 中记录一致。
+            self.assertEqual(manage.readback(win_link), junction_target)
+            self.assertTrue(manage._link_matches(win_link, junction_target, "link:" + rel_target))
+            # 回滚后联接与文件均恢复不存在。
+            manage.rollback()
+            self.assertFalse(win_link.exists() or win_link.is_symlink())
+            self.assertFalse(dummy_file.exists())
+
+        # 4. Windows .cmd 解析。
+        resolved_win = platform_compat.resolve_command(
+            ["openspec", "--version"],
+            platform="win32",
+            which=lambda x: r"C:\npm\openspec.cmd" if x == "openspec" else None,
+        )
+        self.assertEqual(resolved_win, [r"C:\npm\openspec.cmd", "--version"])
+        self.assertEqual(
+            platform_compat.resolve_command(
+                ["openspec", "--version"],
+                platform="darwin",
+                which=lambda x: "/should/not/be/called",
+            ),
+            ["openspec", "--version"],
+        )
+
+        # 5. Windows 下 user_home / expand_user_path 尊重非空 HOME。
+        custom_home = self.base / "custom-win-home"
+        custom_home.mkdir()
+        self.assertEqual(
+            platform_compat.user_home(env={"HOME": str(custom_home)}, platform="win32"),
+            custom_home.resolve(),
+        )
+        self.assertEqual(
+            platform_compat.expand_user_path("~/.claude", env={"HOME": str(custom_home)}, platform="win32"),
+            custom_home.resolve() / ".claude",
+        )
+
+        # 6. SKILL.md 兼容 <python3或python> 且字节数不大于修复前 1994 B。
+        skill_bytes = (SOURCE / "skill/SKILL.md").read_bytes()
+        self.assertLessEqual(len(skill_bytes), 1994)
+        self.assertIn("<python3或python> -I -B", skill_bytes.decode("utf-8"))
+
+        # 8. approval_core 在 subprocess stdout=None 时捕获 TypeError 并转为规范 ValueError。
+        req = {
+            "root": str(self.repo),
+            "change": NAME,
+            "request": "a" * 32,
+            "project": "b" * 64,
+            "instance": "c" * 32,
+            "gate": "A",
+        }
+        with patch.object(
+            approval_core.subprocess,
+            "run",
+            return_value=types.SimpleNamespace(returncode=0, stdout=None, stderr=""),
+        ):
+            with self.assertRaisesRegex(ValueError, "无法解析审阅内容"):
+                approval_core.inspect_request(req, self.sd)
+        # approval_windows --check 遇 TypeError 返回 1，不抛栈。
+        import io
+        from contextlib import redirect_stderr
+
+        buf = io.StringIO()
+        with (
+            patch.object(approval_core, "run_check_mode", side_effect=TypeError("boom")),
+            redirect_stderr(buf),
+        ):
+            self.assertEqual(approval_windows.main(["--check", "a" * 32]), 1)
+        self.assertIn("boom", buf.getvalue())
+        self.assertNotIn("Traceback", buf.getvalue())
+
+        # 7. SD preview 在未安装 / 已安装 openspec-sync-specs 时给出不同指引，不误导执行会失败的命令。
+        self.begin("--target", "page.txt")
+        put(self.repo / "page.txt", "显示通知")
+        self.call("test", "1.1", "--", *PASS)
+        self.review("1.1")
+        self.call("done", "1.1")
+        self.call("test", "final", "--", *PASS)
+        self.review("final")
+        prev_no_sync = self.call("preview")
+        self.assertFalse(prev_no_sync["syncSkill"])
+        self.assertNotIn("SD read openspec-sync-specs", prev_no_sync["next"])
+        self.assertIn("未安装 openspec-sync-specs", prev_no_sync["next"])
+        put(
+            self.home / ".agents/skills/openspec-sync-specs/SKILL.md",
+            "---\nname: openspec-sync-specs\nmetadata:\n  author: openspec\n---\n# Sync\n",
+        )
+        prev_with_sync = self.call("preview")
+        self.assertTrue(prev_with_sync["syncSkill"])
+        self.assertIn("SD read openspec-sync-specs", prev_with_sync["next"])
+
+        # 9. Windows 下 --timezone 保留 TZ 并强制标 manual=True + timezoneWarning；POSIX 下不误标。
+        tz_script = self.base / "check_tz.py"
+        tz_script.write_text(
+            f"""
+import json, os, sys
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+sys.path.insert(0, {str(scripts_dir)!r})
+import evidence, platform_compat, state
+s = state.lookup({NAME!r})
+args = SimpleNamespace(task="final", static=False, report=[], timezone="UTC", red=False, timeout=30)
+cmd = [sys.executable, "-c", "import os; print('Ran 1 test in 0.001s'); print('OK')"]
+os_row = evidence.run_test(s, args, cmd)
+with patch.object(platform_compat, "IS_WINDOWS", True):
+    win_row = evidence.run_test(s, args, cmd)
+print(json.dumps({{"posix": os_row, "win": win_row}}, ensure_ascii=False))
+""",
+            encoding="utf-8",
+        )
+        tz_res = json.loads(self.execute(sys.executable, "-I", "-B", str(tz_script)))
+        self.assertNotIn("timezoneWarning", tz_res["posix"])
+        self.assertFalse(tz_res["posix"]["manual"])
+        self.assertEqual(tz_res["win"]["timezone"], "UTC")
+        self.assertTrue(tz_res["win"]["manual"])
+        self.assertIn("timezoneWarning", tz_res["win"])
+        self.assertIn("TZ", tz_res["win"]["manualReason"])
 
 
 if __name__ == "__main__":

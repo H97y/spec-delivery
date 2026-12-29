@@ -72,14 +72,15 @@ flowchart LR
 
 | 平台 | 安装入口 | 文件锁 / 目录链接 / 权限 | 独立审批端 | 当前验证状态 |
 | --- | --- | --- | --- | --- |
-| **macOS** | `install.sh`（`sh`/`bash`/`zsh`） | `fcntl.flock` / 符号链接 / `uid + 0700` | `Approval.swift`（AppKit + `LocalAuthentication`） | 自动回归 34/34、`swiftc -typecheck`、`--check` 已通过；真实系统认证弹窗待桌面实测 |
+| **macOS** | `install.sh`（`sh`/`bash`/`zsh`） | `fcntl.flock` / 符号链接 / `uid + 0700` | `Approval.swift`（AppKit + `LocalAuthentication`） | 自动回归 35/35、`swiftc -typecheck`、`--check` 已通过；真实系统认证弹窗待桌面实测 |
 | **Linux** | `install.sh`（`sh`/`bash`/`zsh`） | `fcntl.flock` / 符号链接 / `uid + 0700` | `approval_linux.py`（`tkinter` + `pkexec` polkit，需图形会话） | 后端探测与共享审批核心单测通过；真机 `polkit` 弹窗待实测 |
 | **Windows（WSL2，推荐）** | `install.sh` | 同 Linux（完整 POSIX 环境） | 同 Linux（无图形会话时停在待审阶段） | 建议优先使用 WSL2 获得完整 POSIX 体验 |
 | **Windows（原生）** | `install.ps1`（PowerShell 5.1+ / 7+） | `msvcrt.locking` / 无权限时回退 NTFS 目录联接 / 尽力收紧 `icacls` | `approval_windows.py`（`tkinter` + Windows Hello / `UserConsentVerifier`） | 后端探测与共享审批核心单测通过；`pwsh` 语法解析与真机认证/文件锁待实测 |
 
 - **Python 解释器探测**：`install.sh`、`prepare_acceptance.sh` 与 `Approval.swift` 按 `python3` → `python` 自动回退并校验版本 `>= 3.9`；`install.ps1` 按 `py -3` → `python3` → `python` 探测。若本机只有 `python`（3.9+），手工执行本文档命令时将 `python3` 替换为 `python` 即可。
 - **换行符提示（Windows）**：建议在目标项目 `.gitattributes` 中添加 `openspec/** text eol=lf`，避免 `core.autocrlf` 导致字节摘要校验差异。
-- **降级原则**：无图形会话或缺少系统认证后端时，`SD doctor` 明确标 `blocked(...)` 并停在待审阶段，绝不降级为终端 `y/n` 确认或无认证回环 HTTP。
+- **Windows 运行时兼容**：统一显式使用 UTF-8 读写并注入 `PYTHONUTF8=1`；优先尊重非空 `HOME` 环境变量；通过 `shutil.which` 自动解析 npm `.cmd` / `.bat` shim（如 `openspec.cmd`）；Claude 全局入口在无软链权限时支持目录联接回退与回滚；`SD doctor` 实际探测 Windows Hello（`UserConsentVerifier`）可用性；带 `--timezone` 的测试在 Windows 下会附带 `timezoneWarning` 并标记人工复核。
+- **降级原则**：无图形会话或缺少系统认证后端时，`SD doctor` 明确标 `blocked(...)` 并停在待审阶段，绝不降级为终端 `y/n` 确认或无认证回环 HTTP；未安装可选 `openspec-sync-specs` 时，`SD preview` 会改为指引按返回的 `specs`/`archive` 规则在副本合并。
 
 ### 2. 上游技能与工具依赖
 

@@ -20,5 +20,5 @@
 
 1. `VERIFYING` 阶段将任务号替换为 `final`，在当前输入快照上满足全部 `- Verify:` 必验条件及必要回归（仅当测试报告中的已通过测试类或文件路径可证明覆盖时，全量套件命令才可替代任务级窄命令，否则须在最终快照重跑原命令；历史拼错或临时探索失败命令不会阻塞验收），并登记 `final` 全变更审查。保留 RED/GREEN 日志。auto 不接受未知输出或汇总冲突。改用 Node spec/TAP 或提供本次生成的 JUnit XML / Jest JSON，声明变化需 revise A。严格模式保留原复核规则。
 2. 执行 `SD preview ID`。核对归档指令与（若已安装）`SD read openspec-sync-specs --change ID` 的同步语义。脚本在工作区内 `.superpowers/sdd/previews/` 生成可编辑隔离副本（自动从工作区快照排除），仅在该 `copy` 目录中编辑目标 `openspec/specs/.../spec.md`，保留既有主规格的 `# Title`、`## Purpose` 及仍成立的需求与场景；`SD request ID B` 校验通过后会将目标字节冻结至 `~/.local/state/`。不得调用真实工作区的同步、删除或归档命令。自定义生命周期未适配时暂停。
-3. 执行 `SD request ID B`，汇报场景证据、风险、排除项、逐文件同步结果、删除及归档范围。请用户从队列验收。`ACCEPTED` 后执行 `SD archive ID`。中断到 `ARCHIVING` 时核对实际文件、事务与审批，恢复只用同一命令。冲突时保留现场。
+3. 执行 `SD request ID B`，汇报场景证据、风险、排除项、逐文件同步结果、删除及归档范围。auto 显示 `READY_TO_ARCHIVE` 后直接执行 `SD archive ID`，无需人工审批；strict 才请用户从队列验收，并在 `ACCEPTED` 后归档。中断到 `ARCHIVING` 时核对实际文件、事务与审批，恢复只用同一命令。冲突时保留现场。
 4. `ARCHIVED` 后运行 `SD audit --change ID`，按需加 `--since 基线提交` 核查历史。报告严格校验、项目检查、审计和未测项。停止在授权边界。

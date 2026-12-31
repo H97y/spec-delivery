@@ -12,7 +12,7 @@
 | --- | --- |
 | [manage.py](manage.py) | 预览、依赖检查、安装清单、备份和回滚 |
 | [skill/scripts/sd.py](skill/scripts/sd.py) | 从项目根运行。按状态调度命令，写入时核对会话与权限 |
-| [state.py](skill/scripts/state.py) 和 [approval.py](skill/scripts/approval.py) | 持久化实例、文件锁、工作区快照、审批请求及只读决定查询 |
+| [state.py](skill/scripts/state.py)、[identity.py](skill/scripts/identity.py) 和 [approval.py](skill/scripts/approval.py) | 持久化实例、仓库持久随机身份与历史关联存储、文件锁、工作区快照、审批请求及只读决定查询 |
 | [Approval.swift](skill/scripts/Approval.swift) | 用户主动打开的 macOS 审批队列。使用系统身份认证，确认前后各核对一次实际内容 |
 | [native.py](skill/scripts/native.py) 和 [check.py](skill/scripts/check.py) | 探测上游方法、校验增量、任务表、场景映射和 CLI 行号 |
 | [evidence.py](skill/scripts/evidence.py) | 运行明确指定的测试并保存报告、日志、差异包及审查记录 |
@@ -41,6 +41,7 @@
 ```bash
 python3 -B tests/test_delivery.py -v
 python3 -B tests/test_quality.py -v
+python3 -B tests/test_identity.py -v
 swiftc -typecheck skill/scripts/Approval.swift
 ```
 
@@ -84,6 +85,20 @@ python3 -B manage.py --sync --offline
 - 用 `python3 -I -B "$HOME/.agents/skills/spec-delivery/scripts/sd.py" doctor` 检查能力。用 `path openspec`、`path superpowers:test-driven-development` 等查看实际路径。原渠道更新上游后复查。在线 `--sync` 可能补取缺失的 grilling，`--update-grilling` 仅用于管理器维护的私有副本。
 - `SD audit --since 提交` 逐提交对照第一父提交，并核对当前工作区及暂存区。`SD hook` 仅显示命令，获授权后 `SD hook --install` 才创建本地 pre-commit。已有钩子须手动衔接 `SD audit --staged`，安装不会覆盖。
 
+## 仓库身份与跨历史重新关联
+
+- **持久随机身份**：新初始化仓库会在 Git 公共目录（`git rev-parse --git-common-dir`）原子创建 `<common-dir>/spec-delivery-id`（JSON `{version: 1, id: <64位随机hex>}`，POSIX 权限 `0600`），并在 `~/.local/state/spec-delivery/approvals/<project>/identity.json` 登记所在 `commonDir`。同一公共目录下的所有 worktree 共用同一标识；普通目录移动、重挂载或 `.git` 设备号/inode 变化不再分裂历史。绝不以 remote URL、目录名、分支名或 HEAD 相同认定为同一仓库。
+- **故障与边界保护**：
+  - `spec-delivery-id` 若为符号链接、目录、FIFO/设备等特殊文件、JSON 损坏、字段异常或 POSIX 权限过宽（非当前用户 `0600`），所有相关命令非阻塞 fail-closed 报错且绝不自动覆盖；私有元数据与锁/日志读取统一先 `lstat` 检验普通文件并在 POSIX 上使用 `O_NOFOLLOW | O_NONBLOCK`。
+  - `spec-delivery-id` 必须有对应的有效 `identity.json` 支持，且不得为已被其他项目 `history-links.json` 关联的旧 ID；缺失登记的 marker 会拒绝信任且绝不自动补写。若复制仓库或独立 `clone` 导致两个仍存在的 Git 公共目录登记同一标识（即使原仓 marker 已缺失或损坏），`verify_repo_identity` 立即拒绝混用；核对后移除独立副本中的 `<common-dir>/spec-delivery-id`，由副本重新建立独立标识。
+  - Windows 上标记文件遵循用户目录权限与 NTFS `create_only`（`O_CREAT | O_EXCL`）语义，无 POSIX `0600` 位检查；POSIX `create_only` 优先写完整临时文件并经 `os.link` 原子发布（仅在文件系统明确不支持硬链接且目标不存在时回退 `O_CREAT | O_EXCL | O_NOFOLLOW`）；并发初始化与 `relink` 通过 `~/.local/state/spec-delivery/locks/` 下的排他锁串行保护。
+- **历史重新关联（`SD relink`）**：
+  - 只读预览：`SD relink`（不写 `.git/` 或状态目录）。返回 `eligible`、`alreadyLinked`、`rejected` 与建议命令。检测到未关联历史记录时，`SD new` 会阻断并提示先执行 `SD relink`。
+  - 安全应用：`SD relink --apply`。为仓库原子创建持久 `spec-delivery-id`，并在新项目目录下写入 `history-links.json`，固定各旧项目已核验 `ARCHIVED` 实例的 `stateDigest`、`completedDigest`、`base`、`destination` 与 `requestB`。**原历史项目目录、`queue/`、`authority/` 逐字节保持只读不变**。若写 marker 失败（如 `.git` 只读），自动清理新建空目录与临时元数据。
+  - 仓库曾移动且无 marker：须显式指定 `SD relink --from <旧64位项目ID> --allow-moved` 先预览再加 `--apply`；若原路径仍属于另一个活动的 Git 仓库（独立 clone），即使加 `--allow-moved` 仍无条件拒绝。
+  - 严格拒绝边界：篡改/缺失收据、归档前已撤回决定、基线提交在当前仓库不可达、冲突映射（同一旧项目已被其他仓库关联）、级联关联（源项目自身带 `history-links.json`）、路径越界、未完成 `ARCHIVING` 事务及当前活动 worktree 内的未归档实例均会拒绝。已废弃其他根目录的未归档记录仅记入 `skippedOtherRootActive`，绝不作为当前授权或返回给 `SD next`。
+  - 审计语义：跨历史 `SD audit` 会逐项重验原身份绑定、A/B 门禁快照、`completed.json` 摘要、Git 基线可达性以及主规格每步前后哈希链；`SD next <已关联变更ID>` 仅只读返回 `ARCHIVED` 与 `linkedFrom` 摘要。
+
 ## 故障与回滚
 
 - 接续先用 `SD next ID`。待审保留原编号。审批端缺记录时先核实来源。候选变化按影响执行 `SD revise ID B` 或 `SD revise ID A`。已进入归档事务时核对工作区及收据，再以 `SD archive ID` 恢复。不要删除状态、改写勾选或手工补档。
@@ -101,5 +116,6 @@ python3 -B manage.py --sync --offline
 | 规划与范围（T08, T10, T19） | 中文/多编号 AC 一致、禁止提前改主规格、`revise B` 拒改范围、`next` 有界输出与门禁一致 | `test_T08_T10_T12`、`test_T10_proof_and_order`、`test_T19_scope`、规划与 `revise B` 回归、`test_round2_p2_3_next_gate_consistency_and_archiving_owner`、`test_round2_p2_4_bounded_output_and_doctor_matrix` | 外部 store 与非 `spec-driven` schema 仅只读报告 |
 | 测试与覆盖（T14, T23–T25） | `final` 须由报告类或文件证明覆盖；多批次零用例/全跳过/失败阻断，多通过批次自动逐项验证，严格模式维持复核 | `test_T14_T23_T24_T25`、`test_T14_requirements`、`final` 覆盖与零用例回归、`test_round2_p1_1_multibatch_runner_parsing` | 自动模式拒绝无法核验的结果，严格模式保留人工依据 |
 | 归档、预检与审计（T09, T11, T16, T20） | 工作树统一锁顺序、写前全仓预检与二次核验、零落盘事务可安全退出、主规格缺件与暂存审计 | `test_T09_T20_T25`、`test_T11_audit`、`test_T16_recovery`、`test_T16_moved`、并行与审计回归、`test_round2_p1_2_archive_race_and_untouched_exit` | 同 UID 恶意进程主动篡改记录或跳过本地 Git 钩子不在本地方案防护边界内 |
+| 仓库身份与跨历史审计 | 持久随机 marker、worktree 共享、inode/移动稳定、clone/重复 marker 隔离、`SD relink` 幂等与防篡改、跨历史 `audit` 哈希链 | `tests/test_identity.py` | Linux/Windows `create_only` 与锁语义待真机实测；真仓迁移须在安装新版后由维护者显式执行 `SD relink --apply` 并复验 |
 | 安装与可选依赖（T17, T21, T22） | 严格参数解析、父级软链拦截、排除规则与挂载原子回滚、独立 `--update-grilling`、`doctor` 能力矩阵 | `test_T17_T21_integrity`、`test_T22_clients`、安装预览与降级回归、`test_round2_p1_3_link_project_boundary_and_atomicity`、`test_round2_p1_4_install_sh_strict_args` | 跨主版本上游升级须适配后复查；`Approval.swift` 目前通过 `swiftc -typecheck` 与 `--check` 检查 |
 | 跨平台兼容与解释器回退 | `python3`→`python`（`>=3.9`）自动回退、`platform_compat` 抽象、三端独立审批后端（零上下文增量） | `test_cross_platform_python_fallback_and_installers`、`test_cross_platform_compat_and_approval_core` | macOS 本机已实测；Linux `polkit` 与 Windows `UserConsentVerifier` / `msvcrt` / `icacls` / `install.ps1` 须在对应真机桌面实测 |

@@ -74,6 +74,7 @@ RESOURCES = (
     "scripts/check.py",
     "scripts/sd.py",
     "scripts/state.py",
+    "scripts/identity.py",
     "scripts/approval.py",
     "scripts/approval_core.py",
     "scripts/approval_linux.py",

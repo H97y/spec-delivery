@@ -35,6 +35,7 @@
 - **测试与审查**。逐项登记实现和测试文件为 `--target`，任务声明 `- Verify:`。每项先用声明的命令复现 RED，再修改、重跑同一命令并完成其余必验项。自动模式的审查文件以 `Result: PASS` 或 `Result: BLOCKED` 开头，下一行起写实质依据。按规范或风险需要独立审查时用 `--mode sdd`。控制器核对记录与快照，审查者独立性和判断质量由执行方确认。
 - **预检与确定性归档**：`SD preview` 在工作区内被 Git 忽略的隔离副本中完成主规格合并，`SD request B` 校验并冻结字节；`SD archive` 在工作树排他锁下先做归档后全仓严格预检与写前二次核验，只应用冻结的字节并支持中断恢复；零落盘事务经严格核验后可由 `SD revise` 安全退出，已落盘事务禁止重置。
 - **受保护路径审计与钩子**：`SD audit` 从 Git 差异反查 `openspec/specs/` 与 `openspec/changes/` 并按收据核对主规格完整性（不误报普通业务或文档提交），支持 `--change`、`--since` 和 `--staged`（按索引核对本次归档涉及文件），可通过 `SD hook --install` 安装非覆盖式 `pre-commit` 钩子。
+- **稳定仓库身份与跨历史审计（`SD relink`）**：在 Git 公共目录原子保存随机 `spec-delivery-id`（`0600`），所有 worktree 共用且不依赖易变的设备号/inode；检测独立 clone 混用、重复/损坏标记与并发竞争。针对旧版分裂的历史记录，提供只读预览 `SD relink` 与幂等应用 `SD relink --apply`（支持 `--from` 与 `--allow-moved`），在不改动任何原记录、快照或决定的前提下建立摘要固定的 `history-links.json` 供原生 `SD audit` 逐项复验。
 - **多客户端统一托管与严格安装器**：`manage.py` 与 POSIX 兼容的 `install.sh` 维护共享技能入口 `~/.agents/skills/spec-delivery/` 及 Claude Code、Codex、Antigravity 的路由标记段，支持按需选择、预览零写入、独立 `--update-grilling`、带父目录边界校验与原子回滚的单项目挂载、严格参数校验及安全回滚。
 
 ## 上下文成本与模型注意力
@@ -315,6 +316,7 @@ spec-delivery/
 │   └── scripts/
 │       ├── sd.py                 # 主控制器 CLI
 │       ├── state.py              # 项目/实例状态、文件锁与工作区快照
+│       ├── identity.py           # 持久随机仓库身份、重复检测与跨历史关联存储
 │       ├── platform_compat.py    # 跨平台兼容薄抽象（锁、权限、原子写、联接、审批后端）
 │       ├── approval.py           # 质量快照与严格审批查询
 │       ├── approval_core.py      # 独立审批队列共享核心（无命令行批准参数）
@@ -329,6 +331,7 @@ spec-delivery/
 └── tests/
     ├── test_delivery.py          # 隔离临时 HOME 自动化测试（不随技能部署）
     ├── test_quality.py           # 自动质量门禁和兼容性测试
+    ├── test_identity.py          # 仓库身份稳定性、跨历史审计与安全重关联测试
     └── prepare_acceptance.sh     # 真实 macOS 审批队列验收夹具脚本
 ```
 
@@ -342,11 +345,12 @@ spec-delivery/
 
 ## 测试与维护
 
-本版在 macOS 上独立复跑了 35 项既有回归与 8 项自动门禁测试，共 43 项全部通过；真实 Codex、Claude Code CLI 已读取自动门禁状态（使用模拟模型请求）。Antigravity 图形端、手机及 Linux / Windows 真机完整验收仍需补充。
+本版在 macOS 上独立复跑了 35 项既有回归、8 项自动门禁与 11 项仓库身份/跨历史审计测试，共 54 项全部通过；真实 Codex、Claude Code CLI 已读取自动门禁状态（使用模拟模型请求）。Antigravity 图形端、手机及 Linux / Windows 真机完整验收仍需补充。
 
 ```bash
 python3 -B tests/test_delivery.py -v
 python3 -B tests/test_quality.py -v
+python3 -B tests/test_identity.py -v
 swiftc -typecheck skill/scripts/Approval.swift
 sh -n install.sh && bash -n install.sh && zsh -n install.sh
 ```

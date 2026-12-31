@@ -1,10 +1,12 @@
 """跨平台兼容薄抽象层：仅使用 Python 标准库，对外保持统一接口且不增加模型上下文。"""
 
 import contextlib
+import errno
 import hashlib
 import os
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -235,6 +237,52 @@ def secure_private_dir(folder, base):
             raise ValueError("私有目录权限应为 0700")
 
 
+def read_regular_bytes(path, max_bytes=None, check_private_mode=False, label="文件", perm_msg=None):
+    """安全非阻塞读取普通文件：先 lstat 拒绝 FIFO/设备/目录/链接，POSIX 使用 O_NOFOLLOW|O_NONBLOCK。"""
+    p = Path(path)
+    if is_link_or_junction(p):
+        raise ValueError(f"{label}不能为链接")
+    try:
+        lst = os.lstat(p)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        raise ValueError(f"{label}不可读取")
+    if p.resolve() != p:
+        raise ValueError(f"{label}不能为链接")
+    if not stat.S_ISREG(lst.st_mode):
+        raise ValueError(f"{label}损坏")
+    if IS_WINDOWS:
+        if max_bytes is not None and not (0 < lst.st_size <= max_bytes):
+            raise ValueError(f"{label}损坏")
+        raw = p.read_bytes()
+        if max_bytes is not None and not (0 < len(raw) <= max_bytes):
+            raise ValueError(f"{label}损坏")
+        return raw
+    flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(p, flags)
+    except OSError:
+        raise ValueError(f"{label}不能为链接或不可读取")
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"{label}损坏")
+        if check_private_mode and (st.st_uid != os.getuid() or (st.st_mode & 0o077)):
+            raise ValueError(perm_msg or f"{label}权限异常，应为当前用户 0600")
+        if max_bytes is not None and not (0 < st.st_size <= max_bytes):
+            raise ValueError(f"{label}损坏")
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            raw = handle.read(max_bytes + 1) if max_bytes is not None else handle.read()
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if max_bytes is not None and not (0 < len(raw) <= max_bytes):
+        raise ValueError(f"{label}损坏")
+    return raw
+
+
 @contextlib.contextmanager
 def open_private_lock(lock_path, shared=False):
     """跨平台非阻塞文件锁；冲突时统一抛出 ValueError('有未结束的操作，禁止抢占')。"""
@@ -270,15 +318,31 @@ def open_private_lock(lock_path, shared=False):
         return
     import fcntl
 
+    try:
+        lst = os.lstat(lock_path)
+        if not stat.S_ISREG(lst.st_mode):
+            raise ValueError("锁文件类型异常")
+    except FileNotFoundError:
+        pass
     mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
-    with os.fdopen(
-        os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600), "r+"
-    ) as handle:
-        try:
-            fcntl.flock(handle, mode | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise ValueError("有未结束的操作，禁止抢占")
-        yield
+    fd = os.open(
+        lock_path,
+        os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0),
+        0o600,
+    )
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError("锁文件类型异常")
+        with os.fdopen(fd, "r+") as handle:
+            fd = -1
+            try:
+                fcntl.flock(handle, mode | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise ValueError("有未结束的操作，禁止抢占")
+            yield
+    finally:
+        if fd >= 0:
+            os.close(fd)
 
 
 def atomic_write_bytes(path, data, expected_hash=None, hash_fn=None, create_only=False, mode=None):
@@ -286,11 +350,11 @@ def atomic_write_bytes(path, data, expected_hash=None, hash_fn=None, create_only
     path = Path(path)
     if is_link_or_junction(path) or path.resolve() != path:
         raise ValueError("拒绝写入链接")
+    if create_only and expected_hash is not None:
+        raise ValueError("create_only 不能同时指定 expected_hash")
     hasher = hash_fn or _sha256
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     if create_only and IS_WINDOWS:
-        if expected_hash is not None:
-            raise ValueError("create_only 不能同时指定 expected_hash")
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0))
         try:
             with os.fdopen(fd, "wb") as f:
@@ -301,6 +365,7 @@ def atomic_write_bytes(path, data, expected_hash=None, hash_fn=None, create_only
             path.unlink(missing_ok=True)
             raise
         return
+    file_mode = (0o600 if mode is None else mode) & 0o777
     fd, name = tempfile.mkstemp(dir=path.parent)
     try:
         with os.fdopen(fd, "wb") as f:
@@ -318,10 +383,34 @@ def atomic_write_bytes(path, data, expected_hash=None, hash_fn=None, create_only
                 raise ValueError("写入前目标已变化")
             if not IS_WINDOWS:
                 os.chmod(name, (mode if mode is not None else path.stat().st_mode) & 0o777)
-        elif mode is not None and not IS_WINDOWS:
-            os.chmod(name, mode & 0o777)
+        elif (create_only or mode is not None) and not IS_WINDOWS:
+            os.chmod(name, file_mode)
         if create_only:
-            os.link(name, path)
+            try:
+                os.link(name, path)
+            except FileExistsError:
+                raise
+            except OSError as exc:
+                # 仅在文件系统明确不支持硬链接且目标尚不存在时回退 O_CREAT|O_EXCL。
+                if (
+                    exc.errno not in (errno.EOPNOTSUPP, errno.ENOTSUP, errno.EPERM, errno.EMLINK)
+                    or path.exists()
+                    or is_link_or_junction(path)
+                ):
+                    raise
+                fallback_fd = os.open(
+                    path,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                    file_mode,
+                )
+                try:
+                    with os.fdopen(fallback_fd, "wb") as f:
+                        f.write(data)
+                        f.flush()
+                        os.fsync(f.fileno())
+                except BaseException:
+                    path.unlink(missing_ok=True)
+                    raise
         else:
             os.replace(name, path)
     finally:
@@ -329,7 +418,7 @@ def atomic_write_bytes(path, data, expected_hash=None, hash_fn=None, create_only
 
 
 def append_private_line(path, text):
-    """跨平台私有日志单行追加，拒绝符号链接。"""
+    """跨平台私有日志单行追加，拒绝符号链接与特殊文件。"""
     path = Path(path)
     if is_link_or_junction(path):
         raise ValueError("拒绝追加到符号链接")
@@ -338,12 +427,26 @@ def append_private_line(path, text):
             log.write(text)
             log.flush()
         return
-    with os.fdopen(
-        os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600),
-        "a",
-        encoding="utf-8",
-    ) as log:
-        log.write(text)
+    try:
+        lst = os.lstat(path)
+        if not stat.S_ISREG(lst.st_mode):
+            raise ValueError("拒绝追加到非普通文件")
+    except FileNotFoundError:
+        pass
+    fd = os.open(
+        path,
+        os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0),
+        0o600,
+    )
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError("拒绝追加到非普通文件")
+        with os.fdopen(fd, "a", encoding="utf-8") as log:
+            fd = -1
+            log.write(text)
+    finally:
+        if fd >= 0:
+            os.close(fd)
 
 
 def _ps_quote(arg):

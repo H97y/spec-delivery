@@ -11,12 +11,14 @@ import unicodedata
 import uuid
 from pathlib import Path
 
+import identity
 from native import HOME, header, need, run, sha, signature
 from platform_compat import (
     append_private_line,
     atomic_write_bytes,
     is_link_or_junction,
     open_private_lock,
+    read_regular_bytes,
     resolve_command,
     secure_private_dir,
 )
@@ -62,10 +64,129 @@ def git(*args):
     return run("git", *args).decode().rstrip("\n")
 
 
+def git_common_dir():
+    return identity.git_common_dir(ROOT, git)
+
+
+def worktrees():
+    return identity.list_worktrees(ROOT, git)
+
+
 def repository():
-    need(Path(git("rev-parse", "--show-toplevel")).resolve() == ROOT, "请在 Git 项目根目录执行")
-    common = Path(git("rev-parse", "--git-common-dir")).resolve()
-    return signature([str(common), common.stat().st_dev, common.stat().st_ino])
+    """只读解析当前仓库标识：优先持久 marker，其次仅只读回退旧版哈希目录；绝不写入 .git。"""
+    common = git_common_dir()
+    marker_id = identity.read_marker(common)
+    if marker_id is not None:
+        identity.verify_repo_identity(STORE, marker_id, common)
+        return marker_id
+    legacy = identity.legacy_repository(common)
+    legacy_dir = STORE / legacy
+    if legacy_dir.is_dir() and not is_link_or_junction(legacy_dir):
+        return legacy
+    return None
+
+
+def _commit_exists(oid):
+    if not identity.is_valid_oid(oid):
+        return False
+    return (
+        subprocess.run(
+            resolve_command(["git", "cat-file", "-e", oid + "^{commit}"]),
+            capture_output=True,
+        ).returncode
+        == 0
+    )
+
+
+def find_unlinked_legacy_projects(common):
+    """查找尚未通过持久 marker 关联、但属于当前仓库工作树且基线可达的历史项目目录。"""
+    if not STORE.is_dir():
+        return []
+    wt_paths = worktrees()["all_paths"]
+    legacy = identity.legacy_repository(common)
+    matched = set()
+    for child in sorted(STORE.iterdir()):
+        if not identity.is_valid_hex64(child.name):
+            continue
+        if is_link_or_junction(child) or not child.is_dir():
+            continue
+        if child.name == legacy:
+            matched.add(child.name)
+            continue
+        # 已绑定到其他仍存在仓库的 marker 目录不算本仓库未关联旧记录。
+        try:
+            ident = identity.read_identity(STORE, child.name)
+        except ValueError:
+            ident = None
+        if ident is not None:
+            recorded = Path(ident["commonDir"])
+            if not identity.is_same_dir(recorded, common) and identity.is_live_git_common_dir(recorded):
+                continue
+        for sf in child.glob("*/state.json"):
+            try:
+                raw = read_regular_bytes(sf, check_private_mode=False, label=sf.name)
+                if raw is None:
+                    continue
+                s = json.loads(raw)
+            except (OSError, ValueError, TypeError):
+                continue
+            if (
+                isinstance(s, dict)
+                and s.get("project") == child.name
+                and s.get("root") in wt_paths
+                and _commit_exists(s.get("base"))
+            ):
+                matched.add(child.name)
+                break
+    return sorted(matched)
+
+
+def refresh_identity_location(project_id):
+    """当仓库在保留合法 marker 与登记的前提下被移动/重挂载时，安全刷新 identity.json；绝不补写缺失登记。"""
+    common = git_common_dir()
+    marker_id = identity.read_marker(common)
+    if marker_id != project_id:
+        return
+    ident = identity.verify_repo_identity(STORE, project_id, common)
+    if identity.is_same_dir(Path(ident["commonDir"]), common):
+        return
+    lock_name = "repo-init-" + signature([str(common)])
+    with identity.acquire_named_lock(BASE, lock_name, timeout=2.0):
+        # 锁内复核避免并发移动或重复 marker 竞争。
+        cur_marker = identity.read_marker(common)
+        if cur_marker != project_id:
+            return
+        identity.verify_repo_identity(STORE, project_id, common)
+        ident, ident_hash = identity.read_identity_with_hash(STORE, project_id)
+        need(
+            ident is not None,
+            f"仓库身份标记 {project_id[:12]} 缺少有效的本地身份登记（{identity.IDENTITY_FILE}），禁止自动补写",
+        )
+        if identity.is_same_dir(Path(ident["commonDir"]), common):
+            return
+        prev = list(ident.get("previousCommonDirs", []))
+        if ident.get("commonDir"):
+            prev.append(ident["commonDir"])
+        identity.write_identity(BASE, STORE, project_id, common, now, expected_hash=ident_hash, previous=prev)
+
+
+def ensure_repository_for_new():
+    """在新建变更前确保仓库具有持久随机标识；若存在未关联历史记录则阻断并提示先执行 relink。"""
+    common = git_common_dir()
+
+    def _guard(common_dir):
+        unlinked = find_unlinked_legacy_projects(common_dir)
+        if unlinked:
+            preview = ", ".join(p[:12] for p in unlinked[:6])
+            raise ValueError(
+                f"检测到该仓库存在未关联的历史记录（{preview}），"
+                "请先运行 SD relink 预览并执行 SD relink --apply 建立持久仓库标识后再新建变更"
+            )
+
+    project_id, created = identity.init_repository(BASE, STORE, common, now, pre_init_check=_guard)
+    if not created:
+        refresh_identity_location(project_id)
+    return project_id
 
 
 def branch():
@@ -104,8 +225,9 @@ def secure(folder):
 
 
 def load(path):
-    need(path.resolve() == path and path.is_file(), f"缺少可信路径 {path.name}")
-    return json.loads(path.read_bytes())
+    raw = read_regular_bytes(path, check_private_mode=False, label=path.name)
+    need(raw is not None, f"缺少可信路径 {path.name}")
+    return json.loads(raw)
 
 
 def atomic(path, data, expected=None, create_only=False):
@@ -421,26 +543,34 @@ def session():
 
 def instance_dir(s):
     need(
-        re.fullmatch("[a-f0-9]{32}", s["instance"]) and re.fullmatch("[a-f0-9]{64}", s["project"]),
+        identity.is_valid_hex32(s["instance"]) and identity.is_valid_hex64(s["project"]),
         "实例路径非法",
     )
     return STORE / s["project"] / s["instance"]
 
 
-def root_lock():
-    return STORE / repository()
+def root_lock(project=None):
+    project = repository() if project is None else project
+    if project is None:
+        return None
+    need(identity.is_valid_hex64(project), "项目标识非法")
+    return STORE / project
 
 
-def worktree_lock():
-    return root_lock() / "worktrees" / signature([str(ROOT)])
+def worktree_lock(project=None):
+    project = repository() if project is None else project
+    need(project is not None, "尚未登记仓库身份")
+    return root_lock(project) / "worktrees" / signature([str(ROOT)])
 
 
 def unfinished_transactions():
     """发现当前工作区和分支下处于 ARCHIVING 阶段的未完成事务。"""
-    root_dir = root_lock()
+    project = repository()
+    if project is None:
+        return []
+    root_dir = root_lock(project)
     if not root_dir.exists():
         return []
-    project = repository()
     cur_branch = branch()
     cur_root = str(ROOT)
     found = set()
@@ -468,6 +598,8 @@ def unfinished_transactions():
 
 def lookup(name):
     project = repository()
+    if project is None:
+        return None
     key = signature([str(ROOT), branch(), change_id(name)])
     ref = STORE / project / "index" / key
     if not ref.exists():
@@ -494,9 +626,10 @@ def write(s, event, **details):
     append_private_line(path / "events.jsonl", json.dumps(s["last"], ensure_ascii=False) + "\n")
 
 
-def create(name):
+def create(name, project=None):
     need(branch() not in {"", "main", "master"}, "业务实施请先使用专用分支")
-    project = repository()
+    project = ensure_repository_for_new() if project is None else project
+    need(identity.is_valid_hex64(project), "项目标识非法")
     base = head()
     s = dict(
         protocol=PROTOCOL,

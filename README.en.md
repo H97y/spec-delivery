@@ -35,6 +35,7 @@ New changes use **automatic quality checks** by default. The agent works from th
 - **Tests and review.** Register each implementation and test file with `--target` and declare checks with `- Verify:`. Reproduce a failing test for each task, implement the change, rerun the same command, then complete the other checks. In auto mode the review file starts with `Result: PASS` or `Result: BLOCKED` followed by substantive findings. Use `--mode sdd` when policy or risk requires independent review. The controller binds records to snapshots. The operator must verify reviewer independence and judgment.
 - **Preflight and deterministic archive**: `SD preview` merges main specs in a Git-ignored isolated copy inside the workspace; `SD request B` validates and freezes the bytes; `SD archive` acquires an exclusive worktree lock, runs full-repo strict validation preflight and a second pre-write check, applies only frozen bytes, and supports crash recovery. Truly untouched (zero-write) `ARCHIVING` transactions can exit safely via `SD revise`; once any write or move has occurred, resetting is forbidden.
 - **Protected-path audit and Git hook**: `SD audit` inspects Git diffs under `openspec/specs/` and `openspec/changes/` and verifies receipt-expected main specs (no false positives on ordinary code or doc commits). Supports `--change`, `--since`, and `--staged` (index-level check for touched archive receipts), with a non-overwriting `SD hook --install` for `pre-commit`.
+- **Stable repository identity and cross-history audit (`SD relink`)**: Atomically persists a random `spec-delivery-id` (`0600`) inside the Git common directory so all worktrees share one identity independent of device/inode changes, while rejecting duplicate/corrupted markers and separate clones. For legacy split histories, `SD relink` previews read-only and `SD relink --apply` (with optional `--from` / `--allow-moved`) idempotently pins verified `ARCHIVED` instances in `history-links.json` without mutating original records, snapshots, or decisions.
 - **Multi-client management and strict installers**: `manage.py`, POSIX `install.sh`, and Windows `install.ps1` maintain the shared skill entry `~/.agents/skills/spec-delivery/` and managed route blocks for Claude Code, Codex, and Antigravity, with opt-in client selection, zero-write dry runs, isolated `--update-grilling`, parent-validated atomic project linking with rollback, and safe rollback of global syncs.
 
 ## Context Cost and Model Attention
@@ -318,6 +319,7 @@ spec-delivery/
 │   └── scripts/
 │       ├── sd.py                 # Main controller CLI
 │       ├── state.py              # Project/instance state, file locks & workspace snapshots
+│       ├── identity.py           # Persistent random repo identity, duplicate check & history links
 │       ├── platform_compat.py    # Cross-platform shim (locks, permissions, atomic writes, junctions, backends)
 │       ├── approval.py           # Quality snapshots and strict approvals
 │       ├── approval_core.py      # Shared desktop approval queue core (no CLI approve flags)
@@ -332,6 +334,7 @@ spec-delivery/
 └── tests/
     ├── test_delivery.py          # Isolated temp-HOME automated test suite (not deployed)
     ├── test_quality.py           # Automatic checks and compatibility tests
+    ├── test_identity.py          # Stable repo identity, cross-history audit & relink tests
     └── prepare_acceptance.sh     # Real macOS approval-queue acceptance fixture script
 ```
 
@@ -345,11 +348,12 @@ spec-delivery/
 
 ## Testing & Maintenance
 
-All 43 tests (35 existing regressions and 8 automatic quality-gate tests) passed in an independent macOS rerun. Real Codex and Claude Code CLIs read automatic gate state using simulated model requests. Full acceptance on the Antigravity GUI, mobile clients, and native Linux / Windows machines remains to be verified.
+All 54 tests (35 existing regressions, 8 automatic quality-gate tests, and 11 repository-identity/cross-history-audit tests) passed in an independent macOS rerun. Real Codex and Claude Code CLIs read automatic gate state using simulated model requests. Full acceptance on the Antigravity GUI, mobile clients, and native Linux / Windows machines remains to be verified.
 
 ```bash
 python3 -B tests/test_delivery.py -v
 python3 -B tests/test_quality.py -v
+python3 -B tests/test_identity.py -v
 swiftc -typecheck skill/scripts/Approval.swift
 sh -n install.sh && bash -n install.sh && zsh -n install.sh
 ```

@@ -26,6 +26,7 @@ from state import (
     CHANGES,
     ROOT,
     atomic,
+    branch,
     change_id,
     check_branch,
     clean_path,
@@ -33,6 +34,7 @@ from state import (
     create,
     current_session,
     diff_text,
+    ensure_repository_for_new,
     file_hash,
     git,
     instance_dir,
@@ -44,8 +46,8 @@ from state import (
     manifest,
     owner_display,
     public_event,
+    refresh_identity_location,
     register,
-    root_lock,
     scope,
     scope_key,
     session,
@@ -158,7 +160,7 @@ def configure(s, args, incremental=False):
     validate_scope(s)
 
 
-def new(args):
+def new(args, project=None):
     name = change_id(args.change)
     need(not lookup(name), "同一工作区已有此实例，请用 next")
     active = check.openspec("list")["changes"]
@@ -185,7 +187,7 @@ def new(args):
         config and re.search(r"(?m)^schema:[ \t]*spec-driven[ \t]*(?:#.*)?$", config.read_text(encoding="utf-8")),
         "请先核实本地 spec-driven 项目配置",
     )
-    s = create(name)
+    s = create(name, project=project)
     s["approvalMode"] = args.approval_mode
     check_branch(s)
     s["tools"] = native.fingerprint()
@@ -835,6 +837,7 @@ def parser():
         "preview",
         "archive",
         "audit",
+        "relink",
         "hook",
     ):
         cmd = sub.add_parser(op, allow_abbrev=False)
@@ -845,9 +848,13 @@ def parser():
             cmd.add_argument("--change")
             cmd.add_argument("--since")
             cmd.add_argument("--staged", action="store_true")
+        elif op == "relink":
+            cmd.add_argument("--from", dest="sources", action="append", default=[])
+            cmd.add_argument("--allow-moved", action="store_true")
+            cmd.add_argument("--apply", action="store_true")
         elif op == "hook":
             cmd.add_argument("--install", action="store_true")
-        elif op != "doctor":
+        elif op not in ("doctor", "relink"):
             if op == "next":
                 cmd.add_argument("change", nargs="?")
             else:
@@ -957,6 +964,8 @@ def main():
         return
     if op == "audit":
         return audit.check(args)
+    if op == "relink":
+        return audit.relink(args)
     if op == "hook":
         return audit.hook(args.install)
     if op == "next":
@@ -990,9 +999,31 @@ def main():
             return dict(active=active_list, next="SD next ID" if active_list else "SD new ID")
         args.change = candidates[0]
     if op == "new":
-        with lock(worktree_lock(), shared=False):
-            return new(args)
+        need(branch() not in {"", "main", "master"}, "业务实施请先使用专用分支")
+        change_id(args.change)
+        config = next(
+            (
+                clean_path("openspec/config." + ext)
+                for ext in ("yaml", "yml")
+                if clean_path("openspec/config." + ext).is_file()
+            ),
+            None,
+        )
+        need(
+            config
+            and re.search(
+                r"(?m)^schema:[ \t]*spec-driven[ \t]*(?:#.*)?$", config.read_text(encoding="utf-8")
+            ),
+            "请先核实本地 spec-driven 项目配置",
+        )
+        project = ensure_repository_for_new()
+        with lock(worktree_lock(project), shared=False):
+            return new(args, project=project)
     s = lookup(args.change)
+    if not s and op == "next":
+        linked = audit.lookup_linked_archived(args.change)
+        if linked is not None:
+            return linked
     need(s, "未登记此工作区、分支和变更实例。禁止补造历史")
     check_branch(s)
     if op == "inspect":
@@ -1059,7 +1090,8 @@ def main():
                 if "takeover" in s["requests"]:
                     result["takeover"] = s["requests"]["takeover"]["request"]
         return result
-    with lock(worktree_lock(), shared=(op != "archive")):
+    with lock(worktree_lock(s["project"]), shared=(op != "archive")):
+        refresh_identity_location(s["project"])
         with lock(instance_dir(s)):
             need(lookup(args.change) == s, "并发状态变化，请重新查询")
             if op != "claim":
